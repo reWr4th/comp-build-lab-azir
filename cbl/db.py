@@ -146,9 +146,9 @@ def _migrate(con: sqlite3.Connection) -> None:
     con.executescript(LATE_INDEXES)
 
 
-def connect(path: Path) -> sqlite3.Connection:
+def connect(path: Path, timeout: float = 60) -> sqlite3.Connection:
     path.parent.mkdir(parents=True, exist_ok=True)
-    con = sqlite3.connect(str(path), timeout=60)
+    con = sqlite3.connect(str(path), timeout=timeout)
     con.execute("PRAGMA journal_mode=WAL")
     con.execute("PRAGMA synchronous=NORMAL")
     con.executescript(SCHEMA)

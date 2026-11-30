@@ -185,7 +185,11 @@ class Crawler:
             check_match(match)
         except SkipMatch as why:
             return self._skip(match_id, str(why))
-        if not self._accept(match, source):
+        accepted = self._accept(match, source)
+        # Commit now: never hold the database's write lock during a download (which can
+        # include long rate-limit waits), or the player checker can't write.
+        self.con.commit()
+        if not accepted:
             return self._skip(match_id, "no focus champion")
         timeline = self.client.timeline(match_id)
         if not timeline:
@@ -560,7 +564,15 @@ class FocusCrawler(Crawler):
         try:
             sc.ladder.seed_apex()
             while not self.stop.is_set():
-                if sc.step():
+                try:
+                    did = sc.step()
+                except sqlite3.OperationalError as err:
+                    if "locked" not in str(err).lower() and "busy" not in str(err).lower():
+                        raise
+                    con.rollback()
+                    self.stop.wait(2.0)   # the database is busy for a moment: try again
+                    continue
+                if did:
                     self.state["exhausted"] = False
                     self.state["checked"] = sc.checked
                 else:
@@ -642,7 +654,15 @@ class FocusCrawler(Crawler):
                 if max_matches and self.stored >= max_matches:
                     self.log("Match limit reached.")
                     break
-                if self.step_focus() == "wait":
+                try:
+                    result = self.step_focus()
+                except sqlite3.OperationalError as err:
+                    if "locked" not in str(err).lower() and "busy" not in str(err).lower():
+                        raise
+                    self.con.rollback()
+                    time.sleep(2.0)   # the database is busy for a moment: try again
+                    continue
+                if result == "wait":
                     if self.state["exhausted"] and self._backlog() == 0 and self.step_focus() == "wait":
                         self.log("Nothing left to crawl right now (all players checked recently).")
                         break

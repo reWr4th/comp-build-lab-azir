@@ -188,6 +188,40 @@ class FocusCrawlerTest(unittest.TestCase):
         con.close()
 
 
+class LockTest(unittest.TestCase):
+    def test_no_write_lock_while_downloading(self):
+        """The crawler must not hold the database's write lock during a download (which can
+        include long rate-limit waits), or the player checker's writes fail with
+        'database is locked'."""
+        dd = fake_ddragon()
+        rng = random.Random(8)
+        pools = build_pools(dd, rng)
+        focus = pools.champs["MIDDLE"][0]
+        match, timeline = make_game(rng, dd, pools, 1, focus=Focus(focus, "MIDDLE", rate=1.0))
+        paths = Paths(Path(tempfile.mkdtemp(prefix="cbl-lock-"))).ensure()
+        con = dbm.connect(paths.db)
+        con.execute("INSERT INTO players(puuid, tier) VALUES ('p', 'EMERALD')")
+        con.commit()
+        checker = dbm.connect(paths.db, timeout=0.5)   # the other thread's connection
+
+        class SlowRiot:
+            def match(self, mid):
+                return copy.deepcopy(match)
+
+            def timeline(self, mid):
+                # while the timeline downloads, the checker writes: must not be blocked
+                checker.execute("UPDATE players SET focus_points = 1 WHERE puuid = 'p'")
+                checker.commit()
+                return copy.deepcopy(timeline)
+
+        c = FocusCrawler(SlowRiot(), con, Settings(focus_champ=focus), log=lambda m: None, db_path=paths.db)
+        c.process_one("EUW1_1", "EMERALD", "p")
+        self.assertEqual(c.stored, 1)
+        self.assertEqual(con.execute("SELECT focus_points FROM players WHERE puuid='p'").fetchone()[0], 1)
+        checker.close()
+        con.close()
+
+
 class FocusBuildTest(unittest.TestCase):
     def test_stats_only_for_focus_champion(self):
         dd = fake_ddragon()
