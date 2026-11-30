@@ -14,20 +14,25 @@ How it works in detail: [DESIGN.md](DESIGN.md).
 
 ## Why a separate version
 
-Azir is in about 3% of games, so the original crawler found ~45 Azir games per hour. Riot's
-match history can't be filtered by champion, so this version finds **Azir players** first:
+Azir is in about 3% of games, so a normal crawler finds ~45 Azir games per hour. Riot's
+match history can't be filtered by champion, and every game costs 2 requests (the match, to
+see who played, then the timeline with the item purchases). So the ceiling is **50 Azir games
+per 2 minutes (~1,500/hour)**, reached only if almost every match requested has Azir. To get
+close, this version:
 
-1. A checker goes through Plat+ ladder players and looks up their **Azir mastery** (points and
-   the last time they played him). This uses the `euw1` request budget, which is separate from
-   the match budget, so it doesn't slow down match downloads.
-2. The crawler downloads the match histories of players who played Azir recently, starting
-   with the ones with the most Azir mastery, and keeps **only matches with Azir in them**.
-   Matches without Azir cost one request and are never downloaded again.
-3. Azir players met in those games are added too, after checking their rank is Plat+.
-   Players whose games rarely have Azir aren't revisited.
+1. **Finds real Azir players.** A checker looks up the top 5 champions (by mastery) of Plat+
+   ladder players and keeps the ones with Azir in it. This uses the `euw1` request budget,
+   which is separate from the match budget, so it doesn't slow down match downloads.
+2. **Pinpoints before downloading a history.** Mastery says when the player last played
+   Azir, so the crawler first asks only for that player's ranked games around that time
+   (1-3 matches). If one has Azir, the player is confirmed as a ranked Azir player.
+3. **Downloads histories only of confirmed players** (up to 100 games each), and drops the
+   rest of a player's queue as soon as fewer than 35% of their checked games had Azir.
+4. Azir players met in those games are added too (after checking they're Plat+).
 
-The status line shows the real rate; it should be in the hundreds of Azir games per hour
-instead of ~45.
+The status line shows the **hit rate** (share of downloaded matches that had Azir) and the
+games per hour. It starts slower for the first minutes, while the first Azir players are
+found and confirmed.
 
 ---
 
@@ -71,7 +76,7 @@ python -m cbl crawl
 ```
 
 At first it prints `looking for players of this champion...` while it checks ladder players;
-then the Azir games start coming in. Stop it any time with **Ctrl+C** and run it again to
+then the Azir games start coming in. A good run shows a hit rate well above 50%. Stop it any time with **Ctrl+C** and run it again to
 continue. Check progress with:
 
 ```

@@ -13,16 +13,21 @@ Azir; 0 = all games, which is the original Comp Build Lab).
 Match-V5 match histories can't be filtered by champion, and Azir is in ~3% of games, so
 crawling random players wastes ~97% of the match requests. Instead:
 
+Every game costs 2 match requests (match + timeline; the timeline has no champions, so the
+match comes first), so the ceiling is 50 Azir games per 2 minutes. To approach it:
+
 1. **Screener thread** (platform host `euw1`, its own rate budget): takes Plat+ ladder
-   players with the same tier mix as before, and looks up their Azir mastery
-   (Champion-Mastery-V4 by champion: points and last play time). Players met in Azir games
-   get a rank check first (League-V4 entries by PUUID) and are checked before ladder players.
-2. **Main thread** (regional host `europe`): picks players who played Azir within the crawl
-   window (28 days), weighted by tier, highest Azir mastery first. It fetches up to 100 of
-   their ranked match IDs, downloads each match, and only downloads the timeline when Azir is
-   in it. Matches without Azir are remembered as skipped.
-3. **Hit rate**: every match checked from a player's history counts toward their hit rate;
-   after 5 matches, players below 25% Azir games are not revisited.
+   players with the same tier mix as before and fetches their **top 5 champions by mastery**
+   (Champion-Mastery-V4 top). A player is an Azir player only if Azir is in that top 5; we keep
+   his points, his share of the top-5 points and the last time he played Azir. Players met in
+   Azir games get a rank check first (League-V4 entries by PUUID) and are checked first.
+2. **Pinpoint** (main thread, regional host `europe`): for an Azir player who played him
+   within the crawl window (28 days), ask only for the ranked games that started between 90
+   minutes before and 10 minutes after that last play time (1-3 IDs). Each match is
+   downloaded; the timeline only if Azir is in it. A hit confirms a ranked Azir player.
+3. **Expand**: confirmed players (and Azir players met in stored games) get up to 100 ranked
+   match IDs queued. After 6 checked games, a player below a 35% hit rate has the rest of his
+   queue dropped and is not revisited; good players are revisited after 48 hours.
 4. Stats files are built only for Azir (all roles with enough games). The roles of every
    other champion are still recorded, so the app can pre-select your laner.
 5. The app has Azir selected and locked as your champion.

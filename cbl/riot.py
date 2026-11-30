@@ -228,15 +228,22 @@ class RiotClient:
                         f"/lol/champion-mastery/v4/champion-masteries/by-puuid/{puuid}/by-champion/{int(champion)}",
                         method="mastery-by-champion")
 
+    def top_masteries(self, puuid: str, count: int = 5) -> list:
+        """The player's top champions by mastery points (each with championId, points, lastPlayTime)."""
+        return self.get(self.platform, f"/lol/champion-mastery/v4/champion-masteries/by-puuid/{puuid}/top",
+                        {"count": int(count)}, method="mastery-top") or []
+
     def league_by_puuid(self, puuid: str) -> list:
         return self.get(self.platform, f"/lol/league/v4/entries/by-puuid/{puuid}",
                         method="league-by-puuid") or []
 
     def match_ids(self, puuid: str, start_time: int | None = None, count: int = 20,
-                  queue: int = 420):
+                  queue: int = 420, end_time: int | None = None):
         params = {"queue": queue, "type": "ranked", "start": 0, "count": count}
         if start_time:
             params["startTime"] = int(start_time)
+        if end_time:
+            params["endTime"] = int(end_time)
         return self.get(self.region, f"/lol/match/v5/matches/by-puuid/{puuid}/ids", params,
                         method="match-ids") or []
 

@@ -258,9 +258,22 @@ class Crawler:
 # ---------------------------------------------------------------------------------------
 # Focus mode: only games with one champion
 # ---------------------------------------------------------------------------------------
+# Every game costs 2 match requests (the match, to see the champions, then the timeline,
+# which has no champions). So the ceiling is 50 games per 2 minutes, reached only if almost
+# every match requested has the champion. To get close:
+#   1. a player counts only if the champion is in their top 5 by mastery (real mains);
+#   2. "pinpoint": mastery says when they last played it, so first ask only for the ranked
+#      games around that time (1-3 match IDs). A hit confirms a ranked player of it;
+#   3. only confirmed players get their full history (up to 100 games) queued, and that
+#      queue is dropped as soon as their hit rate falls below 35%.
 PLUS_TIERS = list(TIER_WEIGHTS)
-RECRAWL_MIN_HIT_RATE = 0.25   # revisit a player only if >= 25% of their games had the champion
-RANK_UNKNOWN = None
+TOP_MASTERIES = 5
+MIN_HIT_RATE = 0.35
+MIN_SEEN_FOR_RATE = 6
+PINPOINT_BEFORE_S = 90 * 60   # games that started up to 90 min before the last play time...
+PINPOINT_AFTER_S = 10 * 60    # ... or up to 10 min after
+PINPOINT_QUEUE_MAX = 30       # pinpoints only while the queue is short, so results come back fast
+SCREEN_VERSION = "2"          # bump to re-check players screened by an older rule
 
 
 def weighted_tier_order(rng: random.Random) -> list[str]:
@@ -297,7 +310,7 @@ class Screener:
             return True
         row = self.next_unscreened()
         if row:
-            self.check_mastery(row[0])
+            self.check_top(row[0])
             return True
         return False
 
@@ -331,16 +344,20 @@ class Screener:
                 break
         return None
 
-    def check_mastery(self, puuid: str) -> None:
+    def check_top(self, puuid: str) -> None:
+        """Is the champion in the player's top 5 by mastery? Store points, share, last play."""
         try:
-            data = self.client.mastery(puuid, self.focus)
+            top = self.client.top_masteries(puuid, TOP_MASTERIES) or []
         except RiotHTTPError:
-            data = None
-        points = int((data or {}).get("championPoints", 0) or 0)
-        last = int((data or {}).get("lastPlayTime", 0) or 0) // 1000
+            top = []
+        total = sum(int(m.get("championPoints", 0) or 0) for m in top)
+        entry = next((m for m in top if int(m.get("championId", 0)) == self.focus), None)
+        points = int((entry or {}).get("championPoints", 0) or 0)
+        last = int((entry or {}).get("lastPlayTime", 0) or 0) // 1000
+        share = points / total if entry and total else 0.0
         self.con.execute(
-            "UPDATE players SET screened=1, focus_points=?, focus_last=MAX(focus_last, ?) WHERE puuid=?",
-            (points, last, puuid))
+            "UPDATE players SET screened=1, focus_points=?, focus_share=?, focus_last=MAX(focus_last, ?)"
+            " WHERE puuid=?", (points, round(share, 4), last, puuid))
         self.con.commit()
         self.checked += 1
 
@@ -358,52 +375,122 @@ class FocusCrawler(Crawler):
         self.idle_wait = idle_wait
         self.stop = threading.Event()
         self.state = {"exhausted": False, "error": None, "checked": 0}
+        self.matches_checked = 0
+        self.hits = 0
+        self.dropped = 0
 
     # -- hooks ---------------------------------------------------------------------------
     def _accept(self, match: dict, source: str | None) -> bool:
         parts = (match.get("info") or {}).get("participants") or []
         has = any(int(p.get("championId", 0)) == self.focus for p in parts)
+        self.matches_checked += 1
+        self.hits += int(has)
         if source:
             self.con.execute("UPDATE players SET focus_seen = focus_seen + 1,"
-                             " focus_hits = focus_hits + ? WHERE puuid = ?", (1 if has else 0, source))
+                             " focus_hits = focus_hits + ? WHERE puuid = ?", (int(has), source))
+            if not has:
+                seen, hits = self.con.execute(
+                    "SELECT focus_seen, focus_hits FROM players WHERE puuid = ?", (source,)).fetchone() or (0, 0)
+                if seen >= MIN_SEEN_FOR_RATE and hits < MIN_HIT_RATE * seen:
+                    # This player rarely plays it in ranked: drop the rest of their queue.
+                    n = self.con.execute("DELETE FROM pending WHERE source = ?", (source,)).rowcount
+                    self.dropped += max(0, n)
         return has
 
     def _stored(self, match: dict, source: str | None) -> None:
         info = match.get("info") or {}
         when = int(info.get("gameCreation", 0) or 0) // 1000
         for p in info.get("participants") or []:
-            if int(p.get("championId", 0)) != self.focus or not p.get("puuid"):
+            puuid = p.get("puuid")
+            if int(p.get("championId", 0)) != self.focus or not puuid:
                 continue
-            # A player who just played the champion: add them (rank checked by the screener).
-            self.con.execute("INSERT OR IGNORE INTO players(puuid, tier, focus_last) VALUES (?, NULL, ?)",
-                             (p["puuid"], when))
-            self.con.execute("UPDATE players SET focus_last = MAX(focus_last, ?) WHERE puuid = ?",
-                             (when, p["puuid"]))
+            # This player just played the champion in a ranked game: a confirmed player.
+            # New ones get their rank checked by the screener before they are used.
+            self.con.execute(
+                "INSERT OR IGNORE INTO players(puuid, tier, focus_last, focus_seen, focus_hits)"
+                " VALUES (?, NULL, ?, 1, 1)", (puuid, when))
+            self.con.execute(
+                "UPDATE players SET focus_last = MAX(focus_last, ?), focus_hits = MAX(focus_hits, 1),"
+                " focus_seen = MAX(focus_seen, 1) WHERE puuid = ?", (when, puuid))
 
     # -- choosing players ----------------------------------------------------------------
-    def next_candidate(self):
+    def next_expand(self):
+        """A confirmed ranked player of the champion whose history should be (re)queued."""
         window = dbm.now() - self.settings.crawl_days * 86400
         cutoff = dbm.now() - self.settings.recrawl_hours * 3600
         for tier in weighted_tier_order(self.rng):
             row = self.con.execute(
-                "SELECT puuid, tier FROM players WHERE tier = ? AND focus_last >= ? AND last_crawled < ?"
-                " AND (focus_seen < 5 OR focus_hits >= focus_seen * ?)"
-                " ORDER BY (last_crawled = 0) DESC, focus_points DESC LIMIT 1",
-                (tier, window, cutoff, RECRAWL_MIN_HIT_RATE)).fetchone()
+                "SELECT puuid, tier FROM players WHERE tier = ? AND focus_hits >= 1 AND focus_last >= ?"
+                " AND (focus_seen < ? OR focus_hits >= focus_seen * ?)"
+                " AND (stage < 2 OR last_crawled < ?)"
+                " ORDER BY (stage < 2) DESC, CAST(focus_hits AS REAL) / MAX(focus_seen, 1) DESC,"
+                " focus_points DESC LIMIT 1",
+                (tier, window, MIN_SEEN_FOR_RATE, MIN_HIT_RATE, cutoff)).fetchone()
             if row:
                 return row
         return None
 
+    def next_pinpoint(self):
+        """A player with the champion in their top 5 who played it lately, not tried yet."""
+        window = dbm.now() - self.settings.crawl_days * 86400
+        for tier in weighted_tier_order(self.rng):
+            row = self.con.execute(
+                "SELECT puuid, tier, focus_last FROM players WHERE tier = ? AND stage = 0"
+                " AND focus_share > 0 AND focus_last >= ? AND focus_hits = 0"
+                " ORDER BY focus_share DESC, focus_last DESC LIMIT 1", (tier, window)).fetchone()
+            if row:
+                return row
+        return None
+
+    def _queue(self, ids, tier: str, source: str) -> int:
+        new = 0
+        for mid in ids:
+            known = self.con.execute(
+                "SELECT 1 FROM matches WHERE match_id=? UNION ALL SELECT 1 FROM skipped WHERE match_id=?"
+                " UNION ALL SELECT 1 FROM pending WHERE match_id=?", (mid, mid, mid)).fetchone()
+            if not known:
+                self.con.execute("INSERT OR IGNORE INTO pending(match_id, tier, added, source)"
+                                 " VALUES (?,?,?,?)", (mid, tier, dbm.now(), source))
+                new += 1
+        self.con.commit()
+        return new
+
+    def pinpoint(self, puuid: str, tier: str, last: int) -> int:
+        try:
+            ids = self.client.match_ids(puuid, start_time=last - PINPOINT_BEFORE_S,
+                                        end_time=last + PINPOINT_AFTER_S, count=3)
+        except RiotHTTPError as err:
+            self.log(f"  match list skipped ({err})")
+            ids = []
+        self.con.execute("UPDATE players SET stage = 1 WHERE puuid = ?", (puuid,))
+        return self._queue(ids, tier, puuid)
+
+    def expand(self, puuid: str, tier: str) -> int:
+        try:
+            ids = self.client.match_ids(puuid, start_time=dbm.now() - self.settings.crawl_days * 86400,
+                                        count=100)
+        except RiotHTTPError as err:
+            self.log(f"  match list skipped ({err})")
+            ids = []
+        self.con.execute("UPDATE players SET stage = 2, last_crawled = ? WHERE puuid = ?", (dbm.now(), puuid))
+        return self._queue(ids, tier, puuid)
+
     def step_focus(self) -> str:
         """'work' when something was done, 'wait' when waiting for the screener."""
-        row = self.con.execute("SELECT match_id, tier, source FROM pending ORDER BY added LIMIT 1").fetchone()
+        row = self.con.execute(
+            "SELECT match_id, tier, source FROM pending ORDER BY added, rowid LIMIT 1").fetchone()
         pending = self.con.execute("SELECT COUNT(*) FROM pending").fetchone()[0]
-        if row and pending >= PENDING_TARGET // 3:
+        if row and pending >= PINPOINT_QUEUE_MAX:
             self.process_one(*row)
             return "work"
-        cand = self.next_candidate()
-        if cand and pending < PENDING_TARGET:
-            self.queue_matches_of(*cand, count=100)
+        if pending < PENDING_TARGET:
+            cand = self.next_expand()
+            if cand:
+                self.expand(*cand)
+                return "work"
+        cand = self.next_pinpoint()
+        if cand:
+            self.pinpoint(*cand)
             return "work"
         if row:
             self.process_one(*row)
@@ -441,30 +528,47 @@ class FocusCrawler(Crawler):
     def status_line(self, start: float) -> str:
         window = dbm.now() - self.settings.crawl_days * 86400
         q = ",".join("?" * len(PLUS_TIERS))
-        found = self.con.execute(
-            f"SELECT COUNT(*) FROM players WHERE focus_last >= ? AND tier IN ({q})",
+        confirmed = self.con.execute(
+            f"SELECT COUNT(*) FROM players WHERE focus_hits >= 1 AND tier IN ({q})", PLUS_TIERS).fetchone()[0]
+        mains = self.con.execute(
+            f"SELECT COUNT(*) FROM players WHERE focus_share > 0 AND focus_last >= ? AND tier IN ({q})",
             (window, *PLUS_TIERS)).fetchone()[0]
         checked = self.con.execute("SELECT COUNT(*) FROM players WHERE screened = 1").fetchone()[0]
         total = self.con.execute(
             "SELECT COUNT(DISTINCT match_id) FROM participants WHERE champ = ?", (self.focus,)).fetchone()[0]
         pending = self.con.execute("SELECT COUNT(*) FROM pending").fetchone()[0]
         rate = self.stored / max(1e-9, (time.time() - start) / 3600)
+        hit = f"{self.hits / self.matches_checked:.0%}" if self.matches_checked else "-"
         return (f"[{time.strftime('%H:%M:%S')}] stored {self.stored} new ({total} total, ~{rate:.0f}/h)"
-                f" | queued {pending} | players found {found} (checked {checked}) | skipped {self.skipped}")
+                f" | hit rate {hit} | queued {pending} | players: {mains} play it, {confirmed} confirmed"
+                f" (checked {checked})")
+
+    def _upgrade(self) -> None:
+        """First run of this mode or of a newer player rule: clean up what the old one left."""
+        changed = False
+        if dbm.get_meta(self.con, "focus") != str(self.focus):
+            # Match IDs queued by another mode mostly lack the champion; players crawled in
+            # that mode should be usable right away (games already stored cost nothing).
+            self.con.execute("UPDATE players SET last_crawled = 0")
+            dbm.set_meta(self.con, "focus", self.focus)
+            changed = True
+        if dbm.get_meta(self.con, "screen_version") != SCREEN_VERSION:
+            # Players checked with the older "played it lately" rule are checked again with
+            # the top-5 rule, and the queue that rule produced is dropped.
+            self.con.execute("UPDATE players SET screened = 0 WHERE screened = 1 AND focus_points > 0")
+            self.con.execute("UPDATE players SET stage = 0 WHERE focus_hits = 0")
+            dbm.set_meta(self.con, "screen_version", SCREEN_VERSION)
+            changed = True
+        if changed:
+            self.con.execute("DELETE FROM pending")
+        self.con.commit()
 
     def run(self, hours: float | None = None, max_matches: int | None = None) -> None:
         start = time.time()
         last_log = 0.0
-        name = f"champion {self.focus}"
-        self.log(f"Starting crawler for games with {name} (Ctrl+C to stop; it resumes where it left off).")
-        if dbm.get_meta(self.con, "focus") != str(self.focus):
-            # Match IDs queued by another mode (e.g. a copied database) mostly lack the champion,
-            # and players crawled in that mode should be usable right away (their up-to-100
-            # newest games are checked; games already stored cost nothing).
-            self.con.execute("DELETE FROM pending")
-            self.con.execute("UPDATE players SET last_crawled = 0")
-            dbm.set_meta(self.con, "focus", self.focus)
-            self.con.commit()
+        self.log(f"Starting crawler for games with champion {self.focus} "
+                 "(Ctrl+C to stop; it resumes where it left off).")
+        self._upgrade()
         thread = threading.Thread(target=self._screener_loop, name="screener", daemon=True)
         thread.start()
         waiting_logged = False

@@ -23,8 +23,10 @@ class FakeRiot:
         self.games = {m["metadata"]["matchId"]: (m, t) for m, t in games}
         self.ids = sorted(self.games)
         self.focus = focus
+        self.focus_ids = sorted(mid for mid, (m, _) in self.games.items()
+                                if any(p["championId"] == focus for p in m["info"]["participants"]))
         self.calls = Counter()
-        self.ids_for = []
+        self.id_calls = []          # (puuid, pinpoint?)
         self.rank_checked = []
 
     @staticmethod
@@ -43,20 +45,24 @@ class FakeRiot:
     def summoner_puuid(self, sid):
         return None
 
-    def mastery(self, puuid, champion):
-        assert champion == self.focus
+    def top_masteries(self, puuid, count=5):
         self.calls["mastery"] += 1
+        other = [{"championId": 1, "championPoints": 40000, "lastPlayTime": NOW_MS}]
         if self.plays_focus(puuid):
-            return {"championId": champion, "championPoints": 120000, "lastPlayTime": NOW_MS - 3600_000}
-        return None
+            return [{"championId": self.focus, "championPoints": 120000, "lastPlayTime": NOW_MS - 3600_000}] + other
+        return other
 
     def league_by_puuid(self, puuid):
         self.rank_checked.append(puuid)
         return [{"queueType": "RANKED_FLEX_SR", "tier": "GOLD"}, {"queueType": "RANKED_SOLO_5x5", "tier": "DIAMOND"}]
 
-    def match_ids(self, puuid, start_time=None, count=20):
-        self.ids_for.append(puuid)
-        return random.Random(puuid).sample(self.ids, 8)
+    def match_ids(self, puuid, start_time=None, count=20, end_time=None):
+        pin = end_time is not None
+        self.id_calls.append((puuid, pin))
+        r = random.Random(puuid)
+        if pin:   # the ranked game around their last game with the champion
+            return [r.choice(self.focus_ids)]
+        return r.sample(self.ids, 8)
 
     def match(self, mid):
         self.calls["match"] += 1
@@ -74,7 +80,7 @@ class FocusCrawlerTest(unittest.TestCase):
         pools = build_pools(dd, rng)
         focus = pools.champs["MIDDLE"][0]
         games = [make_game(rng, dd, pools, gid, focus=Focus(focus, "MIDDLE", rate=0.5),
-                           created_ms=NOW_MS - 7200_000) for gid in range(1, 41)]
+                           created_ms=NOW_MS - 7200_000) for gid in range(1, 61)]
         fake = FakeRiot(games, focus)
         paths = Paths(Path(tempfile.mkdtemp(prefix="cbl-focus-"))).ensure()
         con = dbm.connect(paths.db)
@@ -88,38 +94,64 @@ class FocusCrawlerTest(unittest.TestCase):
         for mid in stored:
             champs = {c for (c,) in con.execute("SELECT champ FROM participants WHERE match_id=?", (mid,))}
             self.assertIn(focus, champs)
-        # every match without the champion was skipped before its timeline was downloaded
-        self.assertGreater(con.execute("SELECT COUNT(*) FROM skipped WHERE reason='no focus champion'").fetchone()[0], 0)
+        # timelines only for matches with the champion
         self.assertEqual(fake.calls["timeline"], len(stored))
-        # match lists only for players of the champion
-        self.assertTrue(fake.ids_for)
-        self.assertTrue(all(fake.plays_focus(p) for p in fake.ids_for))
+        # match lists only for players of the champion; full histories only once confirmed
+        self.assertTrue(fake.id_calls)
+        self.assertTrue(all(fake.plays_focus(p) for p, _ in fake.id_calls))
+        self.assertTrue(any(pin for _, pin in fake.id_calls))
+        expanded = {p for p, pin in fake.id_calls if not pin}
+        self.assertTrue(expanded)
+        for p in expanded:
+            hits = con.execute("SELECT focus_hits FROM players WHERE puuid=?", (p,)).fetchone()[0]
+            self.assertGreaterEqual(hits, 1)
+        # most requested matches had the champion (pinpoints hit; histories are ~50% here)
+        self.assertGreater(crawler.hits / crawler.matches_checked, 0.5)
         # players met in focus games were rank-checked and used
         self.assertTrue(any(p.startswith("synthetic") for p in fake.rank_checked))
-        self.assertTrue(any(p.startswith("synthetic") for p in fake.ids_for))
         tiers = {t for (t,) in con.execute("SELECT tier FROM players WHERE puuid LIKE 'synthetic%'")}
         self.assertEqual(tiers, {"DIAMOND"})
-        # hit counters were kept for the players whose match lists were used
-        seen = con.execute("SELECT SUM(focus_seen), SUM(focus_hits) FROM players").fetchone()
-        self.assertGreater(seen[0], 0)
-        self.assertGreater(seen[1], 0)
         con.close()
 
-    def test_low_hit_rate_players_are_not_revisited(self):
+    def _crawler(self):
         paths = Paths(Path(tempfile.mkdtemp(prefix="cbl-focus2-"))).ensure()
         con = dbm.connect(paths.db)
-        recent = dbm.now() - 3600
-        old_crawl = dbm.now() - 10 * 86400
-        con.executemany(
-            "INSERT INTO players(puuid, tier, last_crawled, screened, focus_points, focus_last, focus_seen, focus_hits)"
-            " VALUES (?,?,?,?,?,?,?,?)",
-            [("low", "EMERALD", old_crawl, 1, 900000, recent, 40, 2),     # rarely plays it: skip
-             ("main", "EMERALD", old_crawl, 1, 50000, recent, 40, 30),    # main: revisit
-             ("stale", "EMERALD", 0, 1, 900000, recent - 60 * 86400, 0, 0)])  # not played lately
-        con.commit()
         c = FocusCrawler(object(), con, Settings(focus_champ=7, crawl_days=28), log=lambda m: None,
                          db_path=paths.db)
-        self.assertEqual(c.next_candidate()[0], "main")
+        return c, con
+
+    def test_choosing_players(self):
+        c, con = self._crawler()
+        recent = dbm.now() - 3600
+        cols = "puuid, tier, focus_share, focus_last, focus_seen, focus_hits, stage"
+        con.executemany(f"INSERT INTO players({cols}) VALUES (?,?,?,?,?,?,?)", [
+            ("confirmed", "EMERALD", 0.0, recent, 4, 3, 1),       # ranked hits: expand
+            ("low_rate", "EMERALD", 0.5, recent, 10, 1, 2),       # 10% of games: never again
+            ("main", "EMERALD", 0.6, recent, 0, 0, 0),            # top-5 main: pinpoint
+            ("casual", "EMERALD", 0.0, recent, 0, 0, 0),          # not in top 5: ignored
+            ("stale", "EMERALD", 0.9, recent - 60 * 86400, 0, 0, 0),  # not played lately
+            ("tried", "EMERALD", 0.9, recent, 1, 0, 1),           # pinpoint missed
+        ])
+        con.commit()
+        self.assertEqual(c.next_expand()[0], "confirmed")
+        self.assertEqual(c.next_pinpoint()[0], "main")
+        con.execute("UPDATE players SET stage = 2, last_crawled = ? WHERE puuid = 'confirmed'", (dbm.now(),))
+        con.execute("UPDATE players SET stage = 1 WHERE puuid = 'main'")
+        self.assertIsNone(c.next_expand())
+        self.assertIsNone(c.next_pinpoint())
+        con.close()
+
+    def test_low_hit_rate_drops_the_queue(self):
+        c, con = self._crawler()
+        con.execute("INSERT INTO players(puuid, tier, focus_seen, focus_hits) VALUES ('p', 'EMERALD', 5, 1)")
+        con.executemany("INSERT INTO pending(match_id, tier, added, source) VALUES (?, 'EMERALD', 0, ?)",
+                        [("EUW1_1", "p"), ("EUW1_2", "p"), ("EUW1_3", "other")])
+        con.commit()
+        no_focus = {"info": {"participants": [{"championId": 1}, {"championId": 2}]}}
+        self.assertFalse(c._accept(no_focus, "p"))        # 1 hit in 6 games: below 35%
+        left = [m for (m,) in con.execute("SELECT match_id FROM pending ORDER BY match_id")]
+        self.assertEqual(left, ["EUW1_3"])
+        self.assertEqual(c.dropped, 2)
         con.close()
 
 
