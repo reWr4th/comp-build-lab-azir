@@ -1,0 +1,95 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Comp Build Lab</title>
+<link rel="stylesheet" href="/style.css">
+</head>
+<body>
+<header class="top">
+  <div class="brand">
+    <svg viewBox="0 0 22 26" aria-hidden="true">
+      <rect x="6" y="1" width="10" height="4" rx="1.5" fill="#ff5c47"/>
+      <rect x="4.5" y="6" width="13" height="4" rx="1.5" fill="#e98a7c"/>
+      <rect x="3" y="11" width="16" height="4" rx="1.5" fill="#c9c4e0"/>
+      <rect x="1.5" y="16" width="19" height="4" rx="1.5" fill="#8fb8dc"/>
+      <rect x="0" y="21" width="22" height="4" rx="1.5" fill="#5ab8f0"/>
+    </svg>
+    <span>Comp Build Lab<span id="brandFor"></span></span>
+  </div>
+  <div class="data-info" id="dataInfo">Loading…</div>
+</header>
+<div class="demo-banner" id="demoBanner" hidden>Demo data: these games are made up, so the numbers mean nothing. Use it to try the interface.</div>
+
+<main id="setup">
+  <p class="lead" id="lead">Pick your champion, your role and the enemy team. You get <strong>runes, spells, starter, first item and boots</strong> for champ select, then a build that changes as enemies get fed.</p>
+  <div class="setup-grid">
+    <section aria-labelledby="youH">
+      <h2 id="youH">You</h2>
+      <p class="hint">Your champion and the role you're playing.</p>
+      <button class="champ-slot empty" id="mySlot" type="button"></button>
+      <div class="roles" id="roles" role="radiogroup" aria-label="Your role"></div>
+    </section>
+    <section aria-labelledby="enemyH">
+      <h2 id="enemyH">Enemy team</h2>
+      <p class="hint">Mark the enemy who plays in your lane. Their matchup counts double for runes, spells, starter, first item and boots.</p>
+      <ol class="enemy-list" id="enemyList"></ol>
+    </section>
+  </div>
+  <div class="actions">
+    <button class="btn primary" id="optimize" type="button">Optimize my build and runes for this game</button>
+    <button class="btn" id="loadLive" type="button">Load from current game</button>
+    <p class="msg" id="setupMsg" role="status"></p>
+  </div>
+</main>
+
+<main id="plan" hidden>
+  <div class="plan-head">
+    <div class="title">
+      <h1 id="planTitle"></h1>
+      <p class="against" id="planSub"></p>
+    </div>
+    <div class="live-box">
+      <label class="switch"><input type="checkbox" id="liveToggle"> Live updates from the game</label>
+      <span class="live-status" id="liveStatus" role="status"></span>
+    </div>
+    <button class="btn" id="back" type="button">Change champions</button>
+  </div>
+  <div id="planEmpty" class="empty" hidden></div>
+  <div class="plan-grid" id="planGrid">
+    <section class="panel pre" aria-labelledby="preH">
+      <h2 id="preH">Before the game</h2>
+      <p class="hint">Your laner counts double here.</p>
+      <div id="pre"></div>
+    </section>
+    <section class="panel" aria-labelledby="towerH">
+      <h2 id="towerH">Threat tower</h2>
+      <p class="hint">Move an enemy up when they get fed. Higher floors count more. Click the state to switch between even, fed and behind.</p>
+      <ol class="tower" id="tower"></ol>
+      <div class="tower-legend"><span>Top counts most</span><span>Bottom counts least</span></div>
+    </section>
+    <section class="panel" aria-labelledby="buildH">
+      <h2 id="buildH">Build order</h2>
+      <p class="hint">Mark items as you buy them; the rest of the build updates.</p>
+      <ol class="steps" id="steps"></ol>
+      <p class="note" id="buildNote"></p>
+    </section>
+  </div>
+</main>
+
+<dialog class="picker" id="picker" aria-label="Choose a champion">
+  <div class="picker-head">
+    <input type="search" id="pickerSearch" placeholder="Search champions" autocomplete="off" aria-label="Search champions">
+    <button class="btn" type="button" id="pickerClose">Close</button>
+  </div>
+  <div class="picker-grid" id="pickerGrid"></div>
+</dialog>
+
+<footer>
+  <p>Estimates show the change in win probability compared with the average choice, from Platinum+ EUW ranked games. Dots show how much data supports them: full = 1000+ games, half = 300+, empty = fewer.</p>
+  <p>Comp Build Lab isn't endorsed by Riot Games and doesn't reflect the views or opinions of Riot Games or anyone officially involved in producing or managing Riot Games properties. Riot Games, and all associated properties are trademarks or registered trademarks of Riot Games, Inc.</p>
+</footer>
+<script src="/app.js"></script>
+</body>
+</html>

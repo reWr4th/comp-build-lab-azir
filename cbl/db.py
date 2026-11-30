@@ -1,0 +1,217 @@
+"""SQLite storage.
+
+Raw timelines are ~1 MB each, far too big to keep for hundreds of thousands of games, so
+the crawler keeps only what the pipeline needs, packed into small compressed blobs:
+- frames: per-minute team counters (gold, xp, kills, towers, ...) for both teams
+- pgold:  per-minute total gold of each of the 10 players
+- pur:    every item purchase of each player with its time (undo already applied)
+"""
+from __future__ import annotations
+
+import json
+import sqlite3
+import time
+import zlib
+from pathlib import Path
+
+import numpy as np
+
+SCHEMA_VERSION = 1
+
+# Columns of the `frames` blob, one row per timeline frame (~1 per minute).
+FRAME_COLS = [
+    "ts", "gold100", "gold200", "xp100", "xp200", "kills100", "kills200",
+    "towers100", "towers200", "inhibs100", "inhibs200", "dragons100", "dragons200",
+    "barons100", "barons200", "elders100", "elders200", "grubs100", "grubs200",
+    "heralds100", "heralds200",
+]
+FC = {name: i for i, name in enumerate(FRAME_COLS)}
+
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT);
+
+CREATE TABLE IF NOT EXISTS players (
+    puuid TEXT PRIMARY KEY,
+    tier TEXT,
+    last_crawled INTEGER DEFAULT 0,
+    screened INTEGER DEFAULT 0,       -- focus champion mastery checked
+    focus_points INTEGER DEFAULT 0,   -- mastery points on the focus champion
+    focus_last INTEGER DEFAULT 0,     -- last time they played it (unix seconds)
+    focus_seen INTEGER DEFAULT 0,     -- matches checked from their history
+    focus_hits INTEGER DEFAULT 0      -- ... of which had the focus champion
+);
+CREATE INDEX IF NOT EXISTS players_crawl ON players(last_crawled);
+CREATE INDEX IF NOT EXISTS players_tier ON players(tier, last_crawled);
+
+CREATE TABLE IF NOT EXISTS ladder (
+    tier TEXT, division TEXT, page INTEGER, fetched INTEGER, n INTEGER,
+    PRIMARY KEY (tier, division, page)
+);
+
+CREATE TABLE IF NOT EXISTS pending (
+    match_id TEXT PRIMARY KEY,
+    tier TEXT,
+    added INTEGER,
+    source TEXT
+);
+
+CREATE TABLE IF NOT EXISTS skipped (
+    match_id TEXT PRIMARY KEY,
+    reason TEXT
+);
+
+CREATE TABLE IF NOT EXISTS matches (
+    match_id TEXT PRIMARY KEY,
+    patch TEXT,
+    created INTEGER,
+    duration INTEGER,
+    winner INTEGER,
+    tier TEXT,
+    frames BLOB,
+    pgold BLOB,
+    pur BLOB,
+    parser INTEGER
+);
+CREATE INDEX IF NOT EXISTS matches_patch ON matches(patch);
+
+CREATE TABLE IF NOT EXISTS participants (
+    match_id TEXT,
+    pid INTEGER,
+    team INTEGER,
+    champ INTEGER,
+    role TEXT,
+    win INTEGER,
+    spells TEXT,
+    pstyle INTEGER,
+    sstyle INTEGER,
+    perks TEXT,
+    shards TEXT,
+    kills INTEGER, deaths INTEGER, assists INTEGER, gold INTEGER,
+    PRIMARY KEY (match_id, pid)
+);
+CREATE INDEX IF NOT EXISTS participants_champ ON participants(champ, role);
+
+CREATE TABLE IF NOT EXISTS derived (
+    match_id TEXT,
+    pid INTEGER,
+    champ INTEGER,
+    role TEXT,
+    patch TEXT,
+    win INTEGER,
+    enemies TEXT,
+    eroles TEXT,
+    spells TEXT,
+    keystone INTEGER,
+    pstyle INTEGER,
+    sstyle INTEGER,
+    perks TEXT,
+    shards TEXT,
+    starter TEXT,
+    boots INTEGER,
+    boots_y REAL,
+    boots_after INTEGER,
+    first_item INTEGER,
+    items TEXT,
+    PRIMARY KEY (match_id, pid)
+);
+CREATE INDEX IF NOT EXISTS derived_champ ON derived(champ, role);
+"""
+
+
+# Columns added after the first version: a database copied from the original Comp Build Lab
+# gets them automatically.
+MIGRATIONS = {
+    "players": [("screened", "INTEGER DEFAULT 0"), ("focus_points", "INTEGER DEFAULT 0"),
+                ("focus_last", "INTEGER DEFAULT 0"), ("focus_seen", "INTEGER DEFAULT 0"),
+                ("focus_hits", "INTEGER DEFAULT 0")],
+    "pending": [("source", "TEXT")],
+}
+LATE_INDEXES = """
+CREATE INDEX IF NOT EXISTS players_screen ON players(tier, screened);
+CREATE INDEX IF NOT EXISTS players_focus ON players(focus_last);
+"""
+
+
+def _migrate(con: sqlite3.Connection) -> None:
+    for table, cols in MIGRATIONS.items():
+        have = {r[1] for r in con.execute(f"PRAGMA table_info({table})")}
+        for name, decl in cols:
+            if name not in have:
+                con.execute(f"ALTER TABLE {table} ADD COLUMN {name} {decl}")
+    con.executescript(LATE_INDEXES)
+
+
+def connect(path: Path) -> sqlite3.Connection:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    con = sqlite3.connect(str(path), timeout=60)
+    con.execute("PRAGMA journal_mode=WAL")
+    con.execute("PRAGMA synchronous=NORMAL")
+    con.executescript(SCHEMA)
+    _migrate(con)
+    con.execute("INSERT OR IGNORE INTO meta(key, value) VALUES ('schema', ?)", (str(SCHEMA_VERSION),))
+    con.commit()
+    return con
+
+
+def get_meta(con: sqlite3.Connection, key: str, default: str | None = None) -> str | None:
+    row = con.execute("SELECT value FROM meta WHERE key=?", (key,)).fetchone()
+    return row[0] if row else default
+
+
+def set_meta(con: sqlite3.Connection, key: str, value) -> None:
+    con.execute("INSERT OR REPLACE INTO meta(key, value) VALUES (?, ?)", (key, str(value)))
+
+
+# -- compact blobs -------------------------------------------------------------------
+def pack_array(arr) -> bytes:
+    a = np.asarray(arr, dtype=np.int32)
+    if a.ndim != 2:
+        raise ValueError("expected a 2-D array")
+    header = np.array(a.shape, dtype=np.int32).tobytes()
+    return zlib.compress(header + a.tobytes(), 6)
+
+
+def unpack_array(blob: bytes) -> np.ndarray:
+    raw = zlib.decompress(blob)
+    rows, cols = np.frombuffer(raw[:8], dtype=np.int32)
+    return np.frombuffer(raw[8:], dtype=np.int32).reshape(int(rows), int(cols))
+
+
+def pack_json(obj) -> bytes:
+    return zlib.compress(json.dumps(obj, separators=(",", ":")).encode("utf-8"), 6)
+
+
+def unpack_json(blob: bytes):
+    return json.loads(zlib.decompress(blob).decode("utf-8"))
+
+
+# -- writes ----------------------------------------------------------------------------
+def store_match(con: sqlite3.Connection, parsed: dict, tier: str, parser_version: int) -> None:
+    m = parsed["match"]
+    con.execute(
+        "INSERT OR REPLACE INTO matches(match_id, patch, created, duration, winner, tier, frames, pgold, pur, parser)"
+        " VALUES (?,?,?,?,?,?,?,?,?,?)",
+        (m["match_id"], m["patch"], m["created"], m["duration"], m["winner"], tier,
+         pack_array(m["frames"]), pack_array(m["pgold"]), pack_json(m["purchases"]), parser_version))
+    con.executemany(
+        "INSERT OR REPLACE INTO participants(match_id, pid, team, champ, role, win, spells, pstyle, sstyle,"
+        " perks, shards, kills, deaths, assists, gold) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+        [(m["match_id"], p["pid"], p["team"], p["champ"], p["role"], p["win"], p["spells"],
+          p["pstyle"], p["sstyle"], p["perks"], p["shards"], p["kills"], p["deaths"],
+          p["assists"], p["gold"]) for p in parsed["participants"]])
+
+
+def counts(con: sqlite3.Connection) -> dict:
+    q = lambda sql: con.execute(sql).fetchone()[0]
+    return {
+        "matches": q("SELECT COUNT(*) FROM matches"),
+        "pending": q("SELECT COUNT(*) FROM pending"),
+        "skipped": q("SELECT COUNT(*) FROM skipped"),
+        "players": q("SELECT COUNT(*) FROM players"),
+        "players_crawled": q("SELECT COUNT(*) FROM players WHERE last_crawled > 0"),
+        "ladder_pages": q("SELECT COUNT(*) FROM ladder"),
+    }
+
+
+def now() -> int:
+    return int(time.time())

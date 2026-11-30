@@ -1,0 +1,183 @@
+"""Command line: python -m cbl <command>
+
+  crawl    collect Plat+ EUW ranked games from the Riot API (needs RIOT_API_KEY in .env)
+  build    train the win-probability model and compute the stats files
+  serve    start the app in your browser (add --lan to open it on your phone)
+  status   show what is in the database
+  demo     create made-up games so you can try the interface right away
+"""
+from __future__ import annotations
+
+import argparse
+import os
+import random
+import sys
+import time
+import webbrowser
+from pathlib import Path
+
+from . import db as dbm
+from .config import Paths, Settings
+
+
+def _ddragon(paths: Paths):
+    from .ddragon import DDragon, ensure
+    local = os.environ.get("DDRAGON_DIR")
+    folder = Path(local) if local else ensure(paths.ddragon_dir)
+    return DDragon(folder)
+
+
+def cmd_crawl(args, settings: Settings) -> None:
+    from .crawler import Crawler, FocusCrawler
+    from .riot import RiotClient, RiotKeyError
+    paths = Paths.for_mode(False).ensure()
+    try:
+        client = RiotClient(settings.api_key, settings.platform, settings.region)
+        screener_client = RiotClient(settings.api_key, settings.platform, settings.region)
+    except RiotKeyError as err:
+        sys.exit(str(err))
+    con = dbm.connect(paths.db)
+    if settings.focus_champ:
+        FocusCrawler(client, con, settings, screener_client=screener_client, db_path=paths.db).run(
+            hours=args.hours, max_matches=args.max_matches)
+    else:
+        Crawler(client, con, settings).run(hours=args.hours, max_matches=args.max_matches)
+
+
+def cmd_build(args, settings: Settings) -> None:
+    from .build import run
+    paths = Paths.for_mode(args.demo).ensure()
+    dd = _ddragon(paths)
+    con = dbm.connect(paths.db)
+    t0 = time.time()
+    run(con, dd, paths, n_patches=args.patches or settings.stats_patches,
+        min_games=args.min_games or settings.min_games, focus=settings.focus_champ)
+    print(f"Build finished in {time.time() - t0:.0f}s. Start the app with: python -m cbl serve"
+          + (" --demo" if args.demo else ""))
+
+
+def cmd_serve(args, settings: Settings) -> None:
+    from .server import App, serve
+    paths = Paths.for_mode(args.demo).ensure()
+    dd = _ddragon(paths)
+    if not (paths.stats_dir / "index.json").exists():
+        print("No stats yet." + (" Run: python -m cbl demo" if args.demo else
+                                  " Crawl some games and run: python -m cbl build"))
+    app = App(dd, paths, settings, demo=args.demo)
+    if not args.no_browser:
+        try:
+            webbrowser.open(f"http://localhost:{args.port}")
+        except Exception:
+            pass
+    serve(app, port=args.port, lan=args.lan)
+
+
+def cmd_status(args, settings: Settings) -> None:
+    paths = Paths.for_mode(args.demo)
+    if not paths.db.exists():
+        print("No database yet. Start with: python -m cbl crawl")
+        return
+    con = dbm.connect(paths.db)
+    c = dbm.counts(con)
+    print(f"Matches stored:   {c['matches']}")
+    print(f"Matches queued:   {c['pending']}   (skipped: {c['skipped']})")
+    print(f"Players known:    {c['players']}   (match lists checked: {c['players_crawled']})")
+    print(f"Ladder pages:     {c['ladder_pages']}")
+    print("Matches per patch:")
+    for patch, n in con.execute("SELECT patch, COUNT(*) FROM matches GROUP BY patch ORDER BY created DESC"):
+        print(f"  {patch:>8}: {n}")
+    print("Matches per seed tier:")
+    for tier, n in con.execute("SELECT tier, COUNT(*) FROM matches GROUP BY tier ORDER BY 2 DESC"):
+        print(f"  {tier:>12}: {n}")
+    f = settings.focus_champ
+    if f:
+        n = con.execute("SELECT COUNT(DISTINCT match_id) FROM participants WHERE champ = ?", (f,)).fetchone()[0]
+        print(f"Games with champion {f}: {n}")
+        for role, k in con.execute("SELECT role, COUNT(*) FROM participants WHERE champ = ? GROUP BY role"
+                                   " ORDER BY 2 DESC", (f,)):
+            print(f"  {role or '(no role)':>12}: {k}")
+        window = int(time.time()) - settings.crawl_days * 86400
+        found = con.execute("SELECT COUNT(*) FROM players WHERE focus_last >= ? AND tier IN"
+                            " ('PLATINUM','EMERALD','DIAMOND','MASTER','GRANDMASTER','CHALLENGER')",
+                            (window,)).fetchone()[0]
+        checked = con.execute("SELECT COUNT(*) FROM players WHERE screened = 1").fetchone()[0]
+        print(f"Players who played it lately: {found} (players checked: {checked})")
+
+
+def cmd_demo(args, settings: Settings) -> None:
+    from .build import run
+    from .parse import PARSER_VERSION, SkipMatch, parse
+    from .synth import Focus, build_pools, make_game, random_effects
+    paths = Paths.for_mode(True).ensure()
+    dd = _ddragon(paths)
+    if paths.db.exists():
+        for suffix in ("", "-wal", "-shm"):
+            p = Path(str(paths.db) + suffix)
+            if p.exists():
+                p.unlink()
+    con = dbm.connect(paths.db)
+    rng = random.Random(args.seed)
+    pools = build_pools(dd, rng)
+    effects = random_effects(rng, dd, pools)
+    version = f"{dd.version.rsplit('.', 1)[0]}.100.1000"
+    focus = None
+    if settings.focus_champ:
+        champ = settings.focus_champ if settings.focus_champ in dd.champions else pools.champs["MIDDLE"][0]
+        focus = Focus(champ, "MIDDLE", rate=1.0)
+        # make sure the focus champion faces many different enemies in the demo
+        for role in pools.champs:
+            pools.champ_weights[role] = [1.0] * len(pools.champs[role])
+    print(f"Generating {args.matches} made-up games (demo only)...")
+    for gid in range(1, args.matches + 1):
+        match, timeline = make_game(rng, dd, pools, gid, effects, focus=focus, version=version)
+        try:
+            dbm.store_match(con, parse(match, timeline), "DEMO", PARSER_VERSION)
+        except SkipMatch:
+            continue
+        if gid % 1000 == 0:
+            con.commit()
+            print(f"  {gid}/{args.matches}")
+    con.commit()
+    run(con, dd, paths, n_patches=1, min_games=args.min_games,
+        focus=focus.champ if focus else 0)
+    print("Demo data ready. Start it with: python -m cbl serve --demo")
+
+
+def main(argv=None) -> None:
+    parser = argparse.ArgumentParser(prog="python -m cbl", description="Comp Build Lab")
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    p = sub.add_parser("crawl", help="collect games from the Riot API")
+    p.add_argument("--hours", type=float, help="stop after this many hours")
+    p.add_argument("--max-matches", type=int, help="stop after storing this many new matches")
+    p.set_defaults(func=cmd_crawl)
+
+    p = sub.add_parser("build", help="train the model and compute stats")
+    p.add_argument("--patches", type=int, help="number of recent patches to use (default 2)")
+    p.add_argument("--min-games", type=int, help="min games per champion-role (default 150)")
+    p.add_argument("--demo", action="store_true", help="rebuild the demo data")
+    p.set_defaults(func=cmd_build)
+
+    p = sub.add_parser("serve", help="start the app")
+    p.add_argument("--port", type=int, default=8000)
+    p.add_argument("--lan", action="store_true", help="also reachable from your phone on the same Wi-Fi")
+    p.add_argument("--demo", action="store_true", help="use the made-up demo data")
+    p.add_argument("--no-browser", action="store_true", help="don't open the browser")
+    p.set_defaults(func=cmd_serve)
+
+    p = sub.add_parser("status", help="show what is in the database")
+    p.add_argument("--demo", action="store_true")
+    p.set_defaults(func=cmd_status)
+
+    p = sub.add_parser("demo", help="create made-up games to try the interface")
+    p.add_argument("--matches", type=int, default=6000)
+    p.add_argument("--min-games", type=int, default=80)
+    p.add_argument("--seed", type=int, default=1)
+    p.set_defaults(func=cmd_demo)
+
+    args = parser.parse_args(argv)
+    args.func(args, Settings.from_env())
+
+
+if __name__ == "__main__":
+    main()

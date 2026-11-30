@@ -1,0 +1,132 @@
+# Comp Build Lab for Azir
+
+The Azir version of [Comp Build Lab](https://github.com/reWr4th/comp-build-lab): runes, summoner
+spells, starter, boots and a full item build **for Azir against a specific enemy composition**,
+built only from Platinum+ EUW ranked games **that have Azir in them**. During the game, the
+"threat tower" lets you (or the live game data) move enemies up as they get fed, and the build
+updates.
+
+- Personal research project, not a public product.
+- Only aggregate statistics; no individual players are profiled or shown.
+- Data is stored locally and never shared or sold.
+
+How it works in detail: [DESIGN.md](DESIGN.md).
+
+## Why a separate version
+
+Azir is in about 3% of games, so the original crawler found ~45 Azir games per hour. Riot's
+match history can't be filtered by champion, so this version finds **Azir players** first:
+
+1. A checker goes through Plat+ ladder players and looks up their **Azir mastery** (points and
+   the last time they played him). This uses the `euw1` request budget, which is separate from
+   the match budget, so it doesn't slow down match downloads.
+2. The crawler downloads the match histories of players who played Azir recently, starting
+   with the ones with the most Azir mastery, and keeps **only matches with Azir in them**.
+   Matches without Azir cost one request and are never downloaded again.
+3. Azir players met in those games are added too, after checking their rank is Plat+.
+   Players whose games rarely have Azir aren't revisited.
+
+The status line shows the real rate; it should be in the hundreds of Azir games per hour
+instead of ~45.
+
+---
+
+## Setup (once)
+
+You need **Python 3.10 or newer**. Download this repository (green **Code** button, then
+**Download ZIP**, then extract it; or `git clone https://github.com/reWr4th/comp-build-lab-azir`),
+open a terminal in the folder and run:
+
+```
+pip install -r requirements.txt
+```
+
+Create your settings file and put your Riot API key in it:
+
+```
+Copy-Item .env.example .env
+notepad .env
+```
+
+> On Windows, if `python` doesn't work, use `py` instead (e.g. `py -m cbl demo`).
+
+### Bring your games from the original version (optional)
+
+Your old database already has some Azir games, and its other games still help the
+win-probability model. Stop the old crawler (Ctrl+C), then copy `data\cbl.db` from the old
+folder into a `data` folder inside this one (also copy `cbl.db-wal` and `cbl.db-shm` if they
+exist). The new crawler upgrades it automatically and continues from there.
+
+## Try the interface first (made-up data)
+
+```
+python -m cbl demo
+python -m cbl serve --demo
+```
+
+## Collect Azir games
+
+```
+python -m cbl crawl
+```
+
+At first it prints `looking for players of this champion...` while it checks ladder players;
+then the Azir games start coming in. Stop it any time with **Ctrl+C** and run it again to
+continue. Check progress with:
+
+```
+python -m cbl status
+```
+
+It shows how many games with Azir you have, per role, and how many Azir players were found.
+
+A **development key expires every 24 hours**: when the crawler stops with a key error,
+regenerate the key on developer.riotgames.com, paste it into `.env`, and start again.
+
+## Build the stats and open the app
+
+```
+python -m cbl build
+python -m cbl serve
+```
+
+`build` trains the win-probability model and writes the Azir stats (each role needs at least
+150 games; change it with `--min-games`). Run it again after collecting more games, then
+refresh the page. You can keep the crawler running in another terminal while you do this.
+
+The app opens at http://localhost:8000 with Azir already selected and your usual role picked:
+choose the 5 enemies and press **Optimize my build and runes for this game**.
+
+- **On your phone (same Wi-Fi):** `python -m cbl serve --lan`, then open the address it prints.
+- **Live updates:** during a game, turn on "Live updates from the game". The app reads the
+  scoreboard from the game client on your PC (no key needed) and orders the threat tower itself.
+
+## Commands
+
+| Command | What it does |
+|---|---|
+| `python -m cbl crawl` | Collect Plat+ EUW ranked games with Azir (`--hours 8`, `--max-matches 5000`) |
+| `python -m cbl status` | Games stored, games with Azir per role, Azir players found |
+| `python -m cbl build` | Train the model and compute the Azir stats (`--patches 2`, `--min-games 150`) |
+| `python -m cbl serve` | Start the app (`--lan` for your phone, `--port 8000`) |
+| `python -m cbl demo` | Create made-up Azir games to try the interface |
+
+Tests: `python -m unittest discover -s tests -t .`
+
+## Settings (`.env`)
+
+| Setting | Default | Meaning |
+|---|---|---|
+| `RIOT_API_KEY` | | Your key from developer.riotgames.com |
+| `FOCUS_CHAMPION` | 268 (Azir) | Champion id to collect games for; `0` = all games, like the original |
+| `CRAWL_DAYS` | 28 | Only collect games from the last N days (about 2 patches) |
+| `STATS_PATCHES` | 2 | Build stats from the N most recent patches |
+| `MIN_GAMES` | 150 | Games needed before a role gets stats |
+| `PLATFORM` / `REGION` | `euw1` / `europe` | Server for ladders / match data |
+| `LIVE_INSECURE_LOCALHOST` | 0 | Set to 1 only if the live connection to the game fails with a certificate error |
+
+---
+
+Comp Build Lab isn't endorsed by Riot Games and doesn't reflect the views or opinions of Riot Games or anyone officially involved in producing or managing Riot Games properties. Riot Games, and all associated properties are trademarks or registered trademarks of Riot Games, Inc.
+
+Fonts: Big Shoulders Display and Atkinson Hyperlegible, SIL Open Font License (see `web/fonts/`).

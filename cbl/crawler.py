@@ -1,0 +1,506 @@
+"""Crawlers: Plat+ ladders -> players -> ranked match IDs -> match + timeline -> database.
+
+Crawler        all games of Plat+ players (the original Comp Build Lab).
+FocusCrawler   only games with one champion (Azir). Riot's match history can't be filtered
+               by champion, so it first finds players who play Azir:
+               - a "screener" thread checks Plat+ ladder players' Azir mastery (points and
+                 last time played). It uses the platform host (euw1), whose rate limit is
+                 separate from the match data host (europe), so it costs no match requests;
+               - the main thread downloads the match histories of recent Azir players and
+                 keeps only matches with Azir in them. Azir players met in those matches are
+                 added too (after a rank check). Players whose games rarely have Azir are
+                 not revisited.
+
+Both are resumable: stop with Ctrl+C and start again any time.
+"""
+from __future__ import annotations
+
+import random
+import sqlite3
+import sys
+import threading
+import time
+from pathlib import Path
+
+from . import db as dbm
+from .config import APEX_TIERS, DIVISION_TIERS, DIVISIONS, RANKED_SOLO_QUEUE, Settings
+from .parse import PARSER_VERSION, SkipMatch, check_match, parse
+from .riot import RiotClient, RiotHTTPError, RiotKeyError
+
+PENDING_TARGET = 150   # keep about this many match IDs queued
+APEX_REFRESH_S = 3 * 24 * 3600
+# Rough share of each tier among Platinum+ players. Players are picked with these weights so
+# the games mirror the Plat+ population instead of being dominated by the apex ladders.
+TIER_WEIGHTS = {"PLATINUM": 0.42, "EMERALD": 0.36, "DIAMOND": 0.16,
+                "MASTER": 0.045, "GRANDMASTER": 0.01, "CHALLENGER": 0.005}
+
+
+class Crawler:
+    def __init__(self, client: RiotClient, con: sqlite3.Connection, settings: Settings,
+                 log=None, rng: random.Random | None = None):
+        self.client = client
+        self.con = con
+        self.settings = settings
+        self.log = log or (lambda msg: print(msg, flush=True))
+        self.rng = rng or random.Random()
+        self.stored = 0
+        self.skipped = 0
+
+    # -- players --------------------------------------------------------------------
+    def _add_players(self, entries, tier: str) -> int:
+        rows = []
+        for e in entries or []:
+            puuid = e.get("puuid")
+            if not puuid and e.get("summonerId"):
+                try:
+                    puuid = self.client.summoner_puuid(e["summonerId"])
+                except RiotHTTPError:
+                    puuid = None
+            if puuid:
+                rows.append((puuid, tier))
+        self.con.executemany("INSERT OR IGNORE INTO players(puuid, tier) VALUES (?, ?)", rows)
+        self.con.commit()
+        return len(rows)
+
+    def seed_apex(self) -> None:
+        last = int(dbm.get_meta(self.con, "apex_seeded", "0") or 0)
+        if dbm.now() - last < APEX_REFRESH_S:
+            return
+        for tier in APEX_TIERS:
+            try:
+                data = self.client.apex_league(tier, RANKED_SOLO_QUEUE)
+            except RiotHTTPError as err:
+                self.log(f"  ladder {tier}: skipped ({err})")
+                continue
+            n = self._add_players(data.get("entries", []), tier)
+            self.log(f"  ladder {tier}: {n} players")
+        dbm.set_meta(self.con, "apex_seeded", dbm.now())
+        self.con.commit()
+
+    def _next_page(self, tiers) -> tuple | None:
+        """Next unfetched ladder page among `tiers` (page 1 of every division, then page 2...)."""
+        done = {(t, d, p) for t, d, p in self.con.execute("SELECT tier, division, page FROM ladder")}
+        exhausted = {(t, d) for t, d in self.con.execute(
+            "SELECT tier, division FROM ladder WHERE n = 0")}
+        for page in range(1, self.settings.ladder_pages + 1):
+            for tier in tiers:
+                for div in DIVISIONS:
+                    if (tier, div, page) not in done and (tier, div) not in exhausted:
+                        return tier, div, page
+        return None
+
+    def _fetch_page(self, tier: str, div: str, page: int) -> None:
+        try:
+            entries = self.client.league_entries(tier, div, page, RANKED_SOLO_QUEUE)
+        except RiotHTTPError as err:
+            self.log(f"  ladder {tier} {div} page {page}: skipped ({err})")
+            entries = []
+        n = self._add_players(entries, tier)
+        self.con.execute("INSERT OR REPLACE INTO ladder VALUES (?,?,?,?,?)",
+                         (tier, div, page, dbm.now(), len(entries)))
+        self.con.commit()
+        self.log(f"  ladder {tier} {div} page {page}: {n} players")
+
+    def seed_next_page(self, tiers=None) -> bool:
+        nxt = self._next_page(tiers or DIVISION_TIERS)
+        if not nxt:
+            return False
+        self._fetch_page(*nxt)
+        return True
+
+    def next_player(self):
+        """Pick a tier by TIER_WEIGHTS, then a player of that tier (fetching ladder pages as needed)."""
+        cutoff = dbm.now() - self.settings.recrawl_hours * 3600
+        tiers = list(TIER_WEIGHTS)
+        weights = [TIER_WEIGHTS[t] for t in tiers]
+        order = []
+        while tiers:  # weighted order without repetition
+            t = self.rng.choices(tiers, weights=weights)[0]
+            i = tiers.index(t)
+            order.append(t)
+            tiers.pop(i)
+            weights.pop(i)
+        for tier in order:
+            for _ in range(2):
+                row = self.con.execute(
+                    "SELECT puuid, tier FROM players WHERE tier = ? AND last_crawled = 0"
+                    " ORDER BY RANDOM() LIMIT 1", (tier,)).fetchone()
+                if row:
+                    return row
+                if tier in DIVISION_TIERS and self.seed_next_page([tier]):
+                    continue
+                break
+            row = self.con.execute(
+                "SELECT puuid, tier FROM players WHERE tier = ? AND last_crawled < ?"
+                " ORDER BY last_crawled LIMIT 1", (tier, cutoff)).fetchone()
+            if row:
+                return row
+        return None
+
+    def queue_matches_of(self, puuid: str, tier: str, count: int = 20) -> int:
+        start = dbm.now() - self.settings.crawl_days * 86400
+        try:
+            ids = self.client.match_ids(puuid, start_time=start, count=count)
+        except RiotHTTPError as err:
+            self.log(f"  match list skipped ({err})")
+            ids = []
+        self.con.execute("UPDATE players SET last_crawled=? WHERE puuid=?", (dbm.now(), puuid))
+        new = 0
+        for mid in ids:
+            known = self.con.execute(
+                "SELECT 1 FROM matches WHERE match_id=? UNION ALL SELECT 1 FROM skipped WHERE match_id=?"
+                " UNION ALL SELECT 1 FROM pending WHERE match_id=?", (mid, mid, mid)).fetchone()
+            if not known:
+                self.con.execute("INSERT OR IGNORE INTO pending(match_id, tier, added, source)"
+                                 " VALUES (?,?,?,?)", (mid, tier, dbm.now(), puuid))
+                new += 1
+        self.con.commit()
+        return new
+
+    # -- matches --------------------------------------------------------------------
+    def _skip(self, match_id: str, reason: str) -> None:
+        self.con.execute("INSERT OR REPLACE INTO skipped VALUES (?, ?)", (match_id, reason))
+        self.con.execute("DELETE FROM pending WHERE match_id=?", (match_id,))
+        self.con.commit()
+        self.skipped += 1
+
+    def process_one(self, match_id: str, tier: str, source: str | None = None) -> None:
+        try:
+            self._process(match_id, tier, source)
+        except RiotHTTPError as err:
+            self._skip(match_id, f"http {err.status}")
+
+    def _accept(self, match: dict, source: str | None) -> bool:
+        """Hook for FocusCrawler: return False to skip a match before its timeline is fetched."""
+        return True
+
+    def _stored(self, match: dict, source: str | None) -> None:
+        """Hook for FocusCrawler: called after a match was stored."""
+
+    def _process(self, match_id: str, tier: str, source: str | None = None) -> None:
+        match = self.client.match(match_id)
+        if not match:
+            return self._skip(match_id, "not found")
+        try:
+            check_match(match)
+        except SkipMatch as why:
+            return self._skip(match_id, str(why))
+        if not self._accept(match, source):
+            return self._skip(match_id, "no focus champion")
+        timeline = self.client.timeline(match_id)
+        if not timeline:
+            return self._skip(match_id, "no timeline")
+        try:
+            parsed = parse(match, timeline)
+        except SkipMatch as why:
+            return self._skip(match_id, str(why))
+        except (KeyError, TypeError, ValueError) as err:
+            return self._skip(match_id, f"parse error: {err}"[:200])
+        dbm.store_match(self.con, parsed, tier, PARSER_VERSION)
+        self.con.execute("DELETE FROM pending WHERE match_id=?", (match_id,))
+        self._stored(match, source)
+        self.con.commit()
+        self.stored += 1
+
+    # -- main loop --------------------------------------------------------------------
+    def step(self) -> bool:
+        """Do one unit of work. Returns False when there is nothing left to do."""
+        row = self.con.execute("SELECT match_id, tier, source FROM pending ORDER BY added LIMIT 1").fetchone()
+        pending = self.con.execute("SELECT COUNT(*) FROM pending").fetchone()[0]
+        if row and pending >= PENDING_TARGET // 3:
+            self.process_one(*row)
+            return True
+        player = self.next_player()
+        if player and pending < PENDING_TARGET:
+            self.queue_matches_of(*player)
+            return True
+        if row:
+            self.process_one(*row)
+            return True
+        if self.seed_next_page():
+            return True
+        return False
+
+    def run(self, hours: float | None = None, max_matches: int | None = None) -> None:
+        start = time.time()
+        last_log = 0.0
+        self.log("Starting crawler (Ctrl+C to stop; it resumes where it left off).")
+        try:
+            self.seed_apex()
+            while True:
+                if hours and time.time() - start > hours * 3600:
+                    self.log("Time limit reached.")
+                    break
+                if max_matches and self.stored >= max_matches:
+                    self.log("Match limit reached.")
+                    break
+                if not self.step():
+                    self.log("Nothing left to crawl right now (all players checked recently).")
+                    break
+                if time.time() - last_log > 30:
+                    last_log = time.time()
+                    c = dbm.counts(self.con)
+                    rate = self.stored / max(1e-9, (time.time() - start) / 3600)
+                    self.log(f"[{time.strftime('%H:%M:%S')}] stored {self.stored} new "
+                             f"({c['matches']} total, ~{rate:.0f}/h) | queued {c['pending']} | "
+                             f"players {c['players_crawled']}/{c['players']} | skipped {self.skipped}")
+        except KeyboardInterrupt:
+            self.log("\nStopped. Run the same command to continue.")
+        except RiotKeyError as err:
+            self.log(f"\n{err}")
+            sys.exit(2)
+        finally:
+            self.con.commit()
+        c = dbm.counts(self.con)
+        self.log(f"Done: {c['matches']} matches in the database. Next: python -m cbl build")
+
+
+# ---------------------------------------------------------------------------------------
+# Focus mode: only games with one champion
+# ---------------------------------------------------------------------------------------
+PLUS_TIERS = list(TIER_WEIGHTS)
+RECRAWL_MIN_HIT_RATE = 0.25   # revisit a player only if >= 25% of their games had the champion
+RANK_UNKNOWN = None
+
+
+def weighted_tier_order(rng: random.Random) -> list[str]:
+    tiers = list(TIER_WEIGHTS)
+    weights = [TIER_WEIGHTS[t] for t in tiers]
+    order = []
+    while tiers:
+        t = rng.choices(tiers, weights=weights)[0]
+        i = tiers.index(t)
+        order.append(t)
+        tiers.pop(i)
+        weights.pop(i)
+    return order
+
+
+class Screener:
+    """Finds players of the focus champion. Uses only the platform host (euw1)."""
+
+    def __init__(self, client: RiotClient, con: sqlite3.Connection, settings: Settings, focus: int,
+                 log=None, rng: random.Random | None = None):
+        self.client = client
+        self.con = con
+        self.focus = focus
+        self.rng = rng or random.Random()
+        self.log = log or (lambda msg: print(msg, flush=True))
+        self.ladder = Crawler(client, con, settings, log=self.log, rng=self.rng)
+        self.checked = 0
+
+    def step(self) -> bool:
+        """One check. Returns False when there is nobody left to check."""
+        row = self.con.execute("SELECT puuid FROM players WHERE tier IS NULL LIMIT 1").fetchone()
+        if row:
+            self.check_rank(row[0])
+            return True
+        row = self.next_unscreened()
+        if row:
+            self.check_mastery(row[0])
+            return True
+        return False
+
+    def check_rank(self, puuid: str) -> None:
+        """Players met in focus games: is their solo queue rank Plat+?"""
+        try:
+            entries = self.client.league_by_puuid(puuid)
+        except RiotHTTPError:
+            entries = []
+        tier = next((e.get("tier") for e in entries if e.get("queueType") == RANKED_SOLO_QUEUE), None)
+        self.con.execute("UPDATE players SET tier=? WHERE puuid=?", (tier or "UNRANKED", puuid))
+        self.con.commit()
+
+    def next_unscreened(self):
+        # Players met in games with the champion first: they are the most likely mains.
+        q = ",".join("?" * len(PLUS_TIERS))
+        row = self.con.execute(
+            f"SELECT puuid, tier FROM players WHERE screened = 0 AND focus_last > 0 AND tier IN ({q})"
+            " ORDER BY focus_last DESC LIMIT 1", PLUS_TIERS).fetchone()
+        if row:
+            return row
+        for tier in weighted_tier_order(self.rng):
+            for _ in range(2):
+                row = self.con.execute(
+                    "SELECT puuid, tier FROM players WHERE tier = ? AND screened = 0"
+                    " ORDER BY RANDOM() LIMIT 1", (tier,)).fetchone()
+                if row:
+                    return row
+                if tier in DIVISION_TIERS and self.ladder.seed_next_page([tier]):
+                    continue
+                break
+        return None
+
+    def check_mastery(self, puuid: str) -> None:
+        try:
+            data = self.client.mastery(puuid, self.focus)
+        except RiotHTTPError:
+            data = None
+        points = int((data or {}).get("championPoints", 0) or 0)
+        last = int((data or {}).get("lastPlayTime", 0) or 0) // 1000
+        self.con.execute(
+            "UPDATE players SET screened=1, focus_points=?, focus_last=MAX(focus_last, ?) WHERE puuid=?",
+            (points, last, puuid))
+        self.con.commit()
+        self.checked += 1
+
+
+class FocusCrawler(Crawler):
+    def __init__(self, client: RiotClient, con: sqlite3.Connection, settings: Settings,
+                 log=None, rng: random.Random | None = None, screener_client: RiotClient | None = None,
+                 db_path: Path | None = None, idle_wait: float = 20.0):
+        super().__init__(client, con, settings, log, rng)
+        if db_path is None:
+            raise ValueError("FocusCrawler needs db_path (the screener thread opens its own connection)")
+        self.focus = settings.focus_champ
+        self.screener_client = screener_client or client
+        self.db_path = db_path
+        self.idle_wait = idle_wait
+        self.stop = threading.Event()
+        self.state = {"exhausted": False, "error": None, "checked": 0}
+
+    # -- hooks ---------------------------------------------------------------------------
+    def _accept(self, match: dict, source: str | None) -> bool:
+        parts = (match.get("info") or {}).get("participants") or []
+        has = any(int(p.get("championId", 0)) == self.focus for p in parts)
+        if source:
+            self.con.execute("UPDATE players SET focus_seen = focus_seen + 1,"
+                             " focus_hits = focus_hits + ? WHERE puuid = ?", (1 if has else 0, source))
+        return has
+
+    def _stored(self, match: dict, source: str | None) -> None:
+        info = match.get("info") or {}
+        when = int(info.get("gameCreation", 0) or 0) // 1000
+        for p in info.get("participants") or []:
+            if int(p.get("championId", 0)) != self.focus or not p.get("puuid"):
+                continue
+            # A player who just played the champion: add them (rank checked by the screener).
+            self.con.execute("INSERT OR IGNORE INTO players(puuid, tier, focus_last) VALUES (?, NULL, ?)",
+                             (p["puuid"], when))
+            self.con.execute("UPDATE players SET focus_last = MAX(focus_last, ?) WHERE puuid = ?",
+                             (when, p["puuid"]))
+
+    # -- choosing players ----------------------------------------------------------------
+    def next_candidate(self):
+        window = dbm.now() - self.settings.crawl_days * 86400
+        cutoff = dbm.now() - self.settings.recrawl_hours * 3600
+        for tier in weighted_tier_order(self.rng):
+            row = self.con.execute(
+                "SELECT puuid, tier FROM players WHERE tier = ? AND focus_last >= ? AND last_crawled < ?"
+                " AND (focus_seen < 5 OR focus_hits >= focus_seen * ?)"
+                " ORDER BY (last_crawled = 0) DESC, focus_points DESC LIMIT 1",
+                (tier, window, cutoff, RECRAWL_MIN_HIT_RATE)).fetchone()
+            if row:
+                return row
+        return None
+
+    def step_focus(self) -> str:
+        """'work' when something was done, 'wait' when waiting for the screener."""
+        row = self.con.execute("SELECT match_id, tier, source FROM pending ORDER BY added LIMIT 1").fetchone()
+        pending = self.con.execute("SELECT COUNT(*) FROM pending").fetchone()[0]
+        if row and pending >= PENDING_TARGET // 3:
+            self.process_one(*row)
+            return "work"
+        cand = self.next_candidate()
+        if cand and pending < PENDING_TARGET:
+            self.queue_matches_of(*cand, count=100)
+            return "work"
+        if row:
+            self.process_one(*row)
+            return "work"
+        return "wait"
+
+    # -- screener thread -----------------------------------------------------------------
+    def _screener_loop(self) -> None:
+        con = dbm.connect(self.db_path)
+        sc = Screener(self.screener_client, con, self.settings, self.focus, log=self.log,
+                      rng=random.Random(self.rng.random()))
+        try:
+            sc.ladder.seed_apex()
+            while not self.stop.is_set():
+                if sc.step():
+                    self.state["exhausted"] = False
+                    self.state["checked"] = sc.checked
+                else:
+                    self.state["exhausted"] = True
+                    self.stop.wait(self.idle_wait)
+        except RiotKeyError as err:
+            self.state["error"] = str(err)
+        except Exception as err:  # keep the main thread informed
+            self.state["error"] = f"The player checker stopped: {err}"
+        finally:
+            self.state["exhausted"] = True
+            con.close()
+
+    def _backlog(self) -> int:
+        q = ",".join("?" * len(PLUS_TIERS))
+        return self.con.execute(
+            f"SELECT COUNT(*) FROM players WHERE tier IS NULL OR (screened = 0 AND tier IN ({q}))",
+            PLUS_TIERS).fetchone()[0]
+
+    def status_line(self, start: float) -> str:
+        window = dbm.now() - self.settings.crawl_days * 86400
+        q = ",".join("?" * len(PLUS_TIERS))
+        found = self.con.execute(
+            f"SELECT COUNT(*) FROM players WHERE focus_last >= ? AND tier IN ({q})",
+            (window, *PLUS_TIERS)).fetchone()[0]
+        checked = self.con.execute("SELECT COUNT(*) FROM players WHERE screened = 1").fetchone()[0]
+        total = self.con.execute(
+            "SELECT COUNT(DISTINCT match_id) FROM participants WHERE champ = ?", (self.focus,)).fetchone()[0]
+        pending = self.con.execute("SELECT COUNT(*) FROM pending").fetchone()[0]
+        rate = self.stored / max(1e-9, (time.time() - start) / 3600)
+        return (f"[{time.strftime('%H:%M:%S')}] stored {self.stored} new ({total} total, ~{rate:.0f}/h)"
+                f" | queued {pending} | players found {found} (checked {checked}) | skipped {self.skipped}")
+
+    def run(self, hours: float | None = None, max_matches: int | None = None) -> None:
+        start = time.time()
+        last_log = 0.0
+        name = f"champion {self.focus}"
+        self.log(f"Starting crawler for games with {name} (Ctrl+C to stop; it resumes where it left off).")
+        if dbm.get_meta(self.con, "focus") != str(self.focus):
+            # Match IDs queued by another mode (e.g. a copied database) mostly lack the champion,
+            # and players crawled in that mode should be usable right away (their up-to-100
+            # newest games are checked; games already stored cost nothing).
+            self.con.execute("DELETE FROM pending")
+            self.con.execute("UPDATE players SET last_crawled = 0")
+            dbm.set_meta(self.con, "focus", self.focus)
+            self.con.commit()
+        thread = threading.Thread(target=self._screener_loop, name="screener", daemon=True)
+        thread.start()
+        waiting_logged = False
+        try:
+            while True:
+                if self.state["error"]:
+                    self.log(f"\n{self.state['error']}")
+                    sys.exit(2)
+                if hours and time.time() - start > hours * 3600:
+                    self.log("Time limit reached.")
+                    break
+                if max_matches and self.stored >= max_matches:
+                    self.log("Match limit reached.")
+                    break
+                if self.step_focus() == "wait":
+                    if self.state["exhausted"] and self._backlog() == 0 and self.step_focus() == "wait":
+                        self.log("Nothing left to crawl right now (all players checked recently).")
+                        break
+                    if not waiting_logged:
+                        self.log("  looking for players of this champion...")
+                        waiting_logged = True
+                    time.sleep(1.0)
+                else:
+                    waiting_logged = False
+                if time.time() - last_log > 30:
+                    last_log = time.time()
+                    self.log(self.status_line(start))
+        except KeyboardInterrupt:
+            self.log("\nStopped. Run the same command to continue.")
+        except RiotKeyError as err:
+            self.log(f"\n{err}")
+            sys.exit(2)
+        finally:
+            self.stop.set()
+            thread.join(timeout=5)
+            self.con.commit()
+        total = self.con.execute(
+            "SELECT COUNT(DISTINCT match_id) FROM participants WHERE champ = ?", (self.focus,)).fetchone()[0]
+        self.log(f"Done: {total} games with this champion in the database. Next: python -m cbl build")
