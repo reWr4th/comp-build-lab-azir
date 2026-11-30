@@ -9,6 +9,7 @@ Phase 2 (items in game): weights come from the tower position, states from the p
 from __future__ import annotations
 
 import json
+import sqlite3
 from pathlib import Path
 
 from .ddragon import DDragon
@@ -26,10 +27,28 @@ def confidence(n: int) -> str:
 
 
 class Recommender:
-    def __init__(self, stats_dir: Path, dd: DDragon):
+    def __init__(self, stats_dir: Path, dd: DDragon, db_path: Path | None = None):
         self.stats_dir = Path(stats_dir)
         self.dd = dd
+        self.db_path = Path(db_path) if db_path else None
         self._cache: dict[str, tuple[float, dict]] = {}
+
+    def games_against_any(self, champ: int, role: str, enemies: list[int]) -> int | None:
+        """Games (from the last build) with at least one of `enemies` on the enemy team.
+        Needs the database; returns None without it (e.g. when only the stats were shared)."""
+        if not self.db_path or not self.db_path.exists() or not enemies:
+            return None
+        try:
+            con = sqlite3.connect(f"file:{self.db_path.as_posix()}?mode=ro", uri=True, timeout=5)
+            try:
+                cond = " OR ".join(["(',' || enemies || ',') LIKE ?"] * len(enemies))
+                row = con.execute(f"SELECT COUNT(*) FROM derived WHERE champ = ? AND role = ? AND ({cond})",
+                                  (int(champ), role, *[f"%,{int(e)},%" for e in enemies])).fetchone()
+                return int(row[0])
+            finally:
+                con.close()
+        except sqlite3.Error:
+            return None
 
     # -- loading ---------------------------------------------------------------------
     def _load(self, name: str):
@@ -141,12 +160,15 @@ class Recommender:
             tower.append({"champ": int(e["champ"]), "laner": bool(e.get("laner")), "weight": w,
                           "state": STATES.get(str(e.get("state", "even")).lower(), 1)})
 
+        enemy_games = st.get("enemy_games", {})
+        support = {"enemy_games": {str(e["champ"]): int(enemy_games.get(str(e["champ"]), 0)) for e in pre},
+                   "any": self.games_against_any(champ, role, [e["champ"] for e in pre])}
         phase1 = self._phase1(st, pre)
         bought = [int(x) for x in req.get("bought", []) if x]
         boots_bought = int(req["boots_bought"]) if req.get("boots_bought") else None
         build = self._build(st, tower, pre, bought, boots_bought, phase1, role)
         return {"ok": True, "champ": champ, "role": role, "games": st["games"],
-                "winrate": st["winrate"], "patches": st["patches"],
+                "winrate": st["winrate"], "patches": st["patches"], "support": support,
                 "phase1": phase1, "build": build}
 
     def _phase1(self, st: dict, enemies: list[dict]) -> dict:

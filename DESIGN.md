@@ -132,6 +132,12 @@ score(o) = base(o) [or path(o | first item)] + Σ_enemies  weight(e) · dev(o, e
 - Phase 1: weight = 2 for your laner, 1 for the others; state = all (no state split).
 - Phase 2: weight from tower position; state from the pill (or from live data).
 
+Which games feed which part: base(o) and path(o) use **all** games of your champion in your
+role (the general strength of an option); dev(o, e) uses only the games with enemy `e` on
+your enemy team, compared with the games without `e`. The app shows both numbers: the
+games per enemy on each tower floor, and in the header how many games had at least one of
+the five enemies.
+
 The build is chosen slot by slot: each slot picks the best-scoring item that isn't
 already bought/chosen and isn't exclusive with them.
 

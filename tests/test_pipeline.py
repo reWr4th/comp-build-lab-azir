@@ -117,6 +117,22 @@ class PipelineTest(unittest.TestCase):
         self.assertIn("boots", r["build"])
         self.assertTrue(r["phase1"]["spells"] and r["phase1"]["starter"] and r["phase1"]["boots"])
 
+    def test_support_counts(self):
+        st = self.rec.stats(self.me, "MIDDLE")
+        zed_games = st["enemy_games"][str(self.zed)]
+        self.assertGreater(zed_games, 500)          # Zed was the enemy mid in ~half the games
+        self.assertLess(zed_games, st["games"])
+        rec = type(self.rec)(self.paths.stats_dir, self.dd, self.paths.db)
+        r = rec.recommend({"champ": self.me, "role": "MIDDLE", "enemies": self.enemies()})
+        sup = r["support"]
+        self.assertEqual(sup["enemy_games"][str(self.zed)], zed_games)
+        counts = list(sup["enemy_games"].values())
+        self.assertGreaterEqual(sup["any"], max(counts))   # at least the most common enemy's games
+        self.assertLessEqual(sup["any"], min(sum(counts), st["games"]))
+        # without the database (e.g. stats shared with a friend) the union is just unknown
+        self.assertIsNone(self.rec.recommend({"champ": self.me, "role": "MIDDLE",
+                                              "enemies": self.enemies()})["support"]["any"])
+
     def test_missing_data_message(self):
         r = self.rec.recommend({"champ": 40, "role": "UTILITY", "enemies": []})
         if not r["ok"]:

@@ -199,6 +199,10 @@ def aggregate_one(rows, dd: DDragon) -> dict:
     out = {"version": STATS_VERSION, "champ": rows[0][C["champ"]], "role": rows[0][C["role"]],
            "games": n, "winrate": round(float(win.mean()), 4),
            "patches": sorted({r[C["patch"]] for r in rows}, key=patch_key)}
+    # Games with each champion on the enemy team: each enemy's matchup effects come only
+    # from these games.
+    eg = Counter(int(c) for c in E.ravel() if c >= 0)
+    out["enemy_games"] = {str(c): k for c, k in eg.items()}
 
     # Runes: keystone -> (secondary tree, primary rows, secondary pair); shards.
     keys = [p[0] for p in perks]

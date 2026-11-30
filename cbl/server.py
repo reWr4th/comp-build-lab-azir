@@ -31,7 +31,7 @@ class App:
         self.settings = settings
         self.demo = demo
         self.web_dir = Path(web_dir)
-        self.rec = Recommender(paths.stats_dir, dd)
+        self.rec = Recommender(paths.stats_dir, dd, paths.db)
         self.live_fetch = live_fetch or (lambda: live.fetch(paths.riot_cert, settings.live_insecure))
         self._meta = None
         self._lock = threading.Lock()

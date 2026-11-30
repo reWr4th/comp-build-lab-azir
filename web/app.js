@@ -286,7 +286,11 @@ function renderHead() {
   const names = S.tower.map((t) => champName(t.champ));
   let sub = names.length ? `Against ${joinNames(names)}.` : "";
   if (S.rec && S.rec.ok) {
-    sub += ` Based on ${S.rec.games.toLocaleString()} games, ${(S.rec.winrate * 100).toFixed(1)}% win rate.`;
+    const who = `${champName(S.me.champ)} ${roleLabel(S.me.role)}`;
+    const any = S.rec.support ? S.rec.support.any : null;
+    sub += ` ${S.rec.games.toLocaleString()} ${who} games in the data` +
+      (any !== null && any !== undefined ? `, ${any.toLocaleString()} of them against at least one of these enemies.` : ".") +
+      ` ${(S.rec.winrate * 100).toFixed(1)}% win rate.`;
   }
   $("#planSub").textContent = sub;
 }
@@ -421,7 +425,8 @@ function renderTower(animate) {
       <span class="grip" aria-hidden="true" title="Drag to move"></span>
       ${champImg(t.champ, "")}
       <div class="who"><div class="champ-name">${esc(name)}</div>
-        <div class="meta"><span class="weight" title="This enemy counts ×${w} in the build">×${w}</span>${t.laner ? `<span class="laner-tag">your laner</span>` : ""}
+        <div class="meta"><span class="weight" title="This enemy counts ×${w} in the build">×${w}</span>${t.laner ? `<span class="laner-tag" title="Your lane opponent">laner</span>` : ""}
+          ${gamesVs(t.champ)}
           ${lv ? `<span title="Kills/deaths/assists">${lv.kills}/${lv.deaths}/${lv.assists}</span><span>lvl ${lv.level}</span>` : ""}</div></div>
       <button type="button" class="state" data-act="state" aria-label="${esc(name)} is ${STATE_LABEL[t.state]}. Click to change">${STATE_LABEL[t.state]}</button>
       <div class="moves">
@@ -447,6 +452,16 @@ function renderTower(animate) {
       });
     }
   }
+}
+
+function gamesVs(key) {
+  const sup = S.rec && S.rec.ok && S.rec.support;
+  if (!sup || !sup.enemy_games) return "";
+  const n = sup.enemy_games[key] || 0;
+  const tip = `${n.toLocaleString()} ${champName(S.me.champ)} games with ${champName(key)} on the enemy team. ` +
+    `${champName(key)}'s effect on your build comes only from these games` +
+    (n < 100 ? ", so with this few it stays small (unproven matchups are kept near zero)." : ".");
+  return `<span class="${n < 100 ? "few" : ""}" title="${esc(tip)}">${n.toLocaleString()} games</span>`;
 }
 
 function moveFloor(from, to) {

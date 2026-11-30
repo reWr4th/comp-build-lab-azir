@@ -193,10 +193,10 @@ dialog.picker::backdrop { background: rgba(10, 9, 20, 0.7); }
   border: 1px solid color-mix(in srgb, var(--heat) 45%, var(--rule));
   touch-action: manipulation;
 }
-.floor:nth-child(1) { width: 84%; }
-.floor:nth-child(2) { width: 88%; }
-.floor:nth-child(3) { width: 92%; }
-.floor:nth-child(4) { width: 96%; }
+.floor:nth-child(1) { width: 88%; }
+.floor:nth-child(2) { width: 91%; }
+.floor:nth-child(3) { width: 94%; }
+.floor:nth-child(4) { width: 97%; }
 .floor:nth-child(5) { width: 100%; }
 .floor.fed { --heat: var(--ember); }
 .floor.behind { --heat: var(--ice); }
@@ -207,8 +207,10 @@ dialog.picker::backdrop { background: rgba(10, 9, 20, 0.7); }
 .floor img, .floor .mono { width: 44px; height: 44px; border-radius: var(--r-s); }
 .floor .who { min-width: 0; }
 .floor .champ-name { font-family: var(--display); font-weight: 800; font-size: 22px; line-height: 1; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-.floor .meta { font-size: 12px; color: var(--muted); display: flex; gap: 8px; white-space: nowrap; overflow: hidden; }
+.floor .meta { font-size: 12px; color: var(--muted); display: flex; flex-wrap: wrap; column-gap: 8px; row-gap: 0; }
+.floor .meta > span { white-space: nowrap; }
 .floor .meta .laner-tag { color: var(--text); }
+.floor .meta .few { color: var(--loss); }
 .floor .weight { font-variant-numeric: tabular-nums; }
 .state {
   border-radius: 999px; padding: 4px 10px; font-size: 13px; font-weight: 700; border: 1px solid var(--heat);
