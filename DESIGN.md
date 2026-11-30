@@ -17,20 +17,26 @@ Every game costs 2 match requests (match + timeline; the timeline has no champio
 match comes first), so the ceiling is 50 Azir games per 2 minutes. To approach it:
 
 1. **Screener thread** (platform host `euw1`, its own rate budget): takes Plat+ ladder
-   players with the same tier mix as before and fetches their **top 5 champions by mastery**
-   (Champion-Mastery-V4 top). A player is an Azir player only if Azir is in that top 5; we keep
-   his points, his share of the top-5 points and the last time he played Azir. Players met in
-   Azir games get a rank check first (League-V4 entries by PUUID) and are checked first.
+   players with the same tier mix as before and fetches their **top 10 champions by mastery**
+   (Champion-Mastery-V4 top). A player is an Azir player only if Azir is in that top 10; we
+   keep his points, his share of the top-10 points and the last time he played Azir. Order:
+   Azir players met in games (rank check first, League-V4 entries by PUUID), then the mid
+   laners of downloaded games (rank checked only if Azir is in their top 10), then ladder
+   players.
 2. **Pinpoint** (main thread, regional host `europe`): for an Azir player who played him
    within the crawl window (28 days), ask only for the ranked games that started between 90
    minutes before and 10 minutes after that last play time (1-3 IDs). Each match is
    downloaded; the timeline only if Azir is in it. A hit confirms a ranked Azir player.
 3. **Expand**: confirmed players (and Azir players met in stored games) get up to 100 ranked
-   match IDs queued. After 6 checked games, a player below a 35% hit rate has the rest of his
-   queue dropped and is not revisited; good players are revisited after 48 hours.
-4. Stats files are built only for Azir (all roles with enough games). The roles of every
+   match IDs queued. The queue is processed best first, by (hits + 1) / (checked + 2) of the
+   player it came from. After 8 checked games, a player below a 15% hit rate has the rest of
+   his queue dropped and is not revisited; good players are revisited after 48 hours.
+4. **Explore when idle**: with no queue and no player to follow, 20 recent ranked games of a
+   random Plat+ player are queued (lowest priority). ~3% of random games have Azir, and each
+   one stored adds a confirmed Azir player, so the match budget is never wasted waiting.
+5. Stats files are built only for Azir (all roles with enough games). The roles of every
    other champion are still recorded, so the app can pre-select your laner.
-5. The app has Azir selected and locked as your champion.
+6. The app has Azir selected and locked as your champion.
 
 ---
 

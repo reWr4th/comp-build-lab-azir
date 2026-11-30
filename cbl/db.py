@@ -40,7 +40,8 @@ CREATE TABLE IF NOT EXISTS players (
     focus_seen INTEGER DEFAULT 0,     -- matches checked from their history
     focus_hits INTEGER DEFAULT 0,     -- ... of which had the focus champion
     focus_share REAL DEFAULT 0,       -- its share of the player's top-5 mastery (0 = not in top 5)
-    stage INTEGER DEFAULT 0           -- 0 new, 1 pinpointed, 2 history queued
+    stage INTEGER DEFAULT 0,          -- 0 new, 1 pinpointed, 2 history queued
+    mid_seen INTEGER DEFAULT 0        -- seen playing mid in a downloaded game (checked first)
 );
 CREATE INDEX IF NOT EXISTS players_crawl ON players(last_crawled);
 CREATE INDEX IF NOT EXISTS players_tier ON players(tier, last_crawled);
@@ -126,12 +127,13 @@ MIGRATIONS = {
     "players": [("screened", "INTEGER DEFAULT 0"), ("focus_points", "INTEGER DEFAULT 0"),
                 ("focus_last", "INTEGER DEFAULT 0"), ("focus_seen", "INTEGER DEFAULT 0"),
                 ("focus_hits", "INTEGER DEFAULT 0"), ("focus_share", "REAL DEFAULT 0"),
-                ("stage", "INTEGER DEFAULT 0")],
+                ("stage", "INTEGER DEFAULT 0"), ("mid_seen", "INTEGER DEFAULT 0")],
     "pending": [("source", "TEXT")],
 }
 LATE_INDEXES = """
 CREATE INDEX IF NOT EXISTS players_screen ON players(tier, screened);
 CREATE INDEX IF NOT EXISTS players_focus ON players(focus_last);
+CREATE INDEX IF NOT EXISTS players_mid ON players(mid_seen, screened);
 """
 
 

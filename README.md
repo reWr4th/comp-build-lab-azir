@@ -20,15 +20,19 @@ see who played, then the timeline with the item purchases). So the ceiling is **
 per 2 minutes (~1,500/hour)**, reached only if almost every match requested has Azir. To get
 close, this version:
 
-1. **Finds real Azir players.** A checker looks up the top 5 champions (by mastery) of Plat+
-   ladder players and keeps the ones with Azir in it. This uses the `euw1` request budget,
-   which is separate from the match budget, so it doesn't slow down match downloads.
+1. **Finds real Azir players.** A checker looks up the top 10 champions (by mastery) of
+   players and keeps the ones with Azir in it. It checks the mid laners seen in downloaded
+   games first, then Plat+ ladder players. This uses the `euw1` request budget, which is
+   separate from the match budget, so it doesn't slow down match downloads.
 2. **Pinpoints before downloading a history.** Mastery says when the player last played
    Azir, so the crawler first asks only for that player's ranked games around that time
    (1-3 matches). If one has Azir, the player is confirmed as a ranked Azir player.
-3. **Downloads histories only of confirmed players** (up to 100 games each), and drops the
-   rest of a player's queue as soon as fewer than 35% of their checked games had Azir.
-4. Azir players met in those games are added too (after checking they're Plat+).
+3. **Downloads histories only of confirmed players** (up to 100 games each), processes the
+   queue best players first, and drops a player's queue if fewer than 15% of their checked
+   games had Azir.
+4. Azir players met in any downloaded game are added too (after checking they're Plat+).
+5. **Never sits idle:** when there's no Azir player to follow, it checks recent games of
+   random Plat+ players; every Azir game found there confirms another Azir player.
 
 The status line shows the **hit rate** (share of downloaded matches that had Azir) and the
 games per hour. It starts slower for the first minutes, while the first Azir players are

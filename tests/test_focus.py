@@ -26,7 +26,7 @@ class FakeRiot:
         self.focus_ids = sorted(mid for mid, (m, _) in self.games.items()
                                 if any(p["championId"] == focus for p in m["info"]["participants"]))
         self.calls = Counter()
-        self.id_calls = []          # (puuid, pinpoint?)
+        self.id_calls = []          # (puuid, pinpoint?, count)
         self.rank_checked = []
 
     @staticmethod
@@ -58,7 +58,7 @@ class FakeRiot:
 
     def match_ids(self, puuid, start_time=None, count=20, end_time=None):
         pin = end_time is not None
-        self.id_calls.append((puuid, pin))
+        self.id_calls.append((puuid, pin, count))
         r = random.Random(puuid)
         if pin:   # the ranked game around their last game with the champion
             return [r.choice(self.focus_ids)]
@@ -96,17 +96,24 @@ class FocusCrawlerTest(unittest.TestCase):
             self.assertIn(focus, champs)
         # timelines only for matches with the champion
         self.assertEqual(fake.calls["timeline"], len(stored))
-        # match lists only for players of the champion; full histories only once confirmed
+        # pinpoints and full histories only for players of the champion, full histories only
+        # once confirmed; other players' games only as short "exploration" lists
         self.assertTrue(fake.id_calls)
-        self.assertTrue(all(fake.plays_focus(p) for p, _ in fake.id_calls))
-        self.assertTrue(any(pin for _, pin in fake.id_calls))
-        expanded = {p for p, pin in fake.id_calls if not pin}
+        self.assertTrue(any(pin for _, pin, _ in fake.id_calls))
+        for p, pin, count in fake.id_calls:
+            if pin or count == 100:
+                self.assertTrue(fake.plays_focus(p), p)
+            else:
+                self.assertEqual(count, 20)
+        expanded = {p for p, pin, count in fake.id_calls if count == 100}
         self.assertTrue(expanded)
         for p in expanded:
             hits = con.execute("SELECT focus_hits FROM players WHERE puuid=?", (p,)).fetchone()[0]
             self.assertGreaterEqual(hits, 1)
         # most requested matches had the champion (pinpoints hit; histories are ~50% here)
         self.assertGreater(crawler.hits / crawler.matches_checked, 0.5)
+        # mid laners of downloaded games were checked
+        self.assertGreater(con.execute("SELECT COUNT(*) FROM players WHERE mid_seen = 1 AND screened = 1").fetchone()[0], 0)
         # players met in focus games were rank-checked and used
         self.assertTrue(any(p.startswith("synthetic") for p in fake.rank_checked))
         tiers = {t for (t,) in con.execute("SELECT tier FROM players WHERE puuid LIKE 'synthetic%'")}
@@ -143,15 +150,41 @@ class FocusCrawlerTest(unittest.TestCase):
 
     def test_low_hit_rate_drops_the_queue(self):
         c, con = self._crawler()
-        con.execute("INSERT INTO players(puuid, tier, focus_seen, focus_hits) VALUES ('p', 'EMERALD', 5, 1)")
+        con.execute("INSERT INTO players(puuid, tier, focus_seen, focus_hits) VALUES ('p', 'EMERALD', 7, 1)")
         con.executemany("INSERT INTO pending(match_id, tier, added, source) VALUES (?, 'EMERALD', 0, ?)",
                         [("EUW1_1", "p"), ("EUW1_2", "p"), ("EUW1_3", "other")])
         con.commit()
         no_focus = {"info": {"participants": [{"championId": 1}, {"championId": 2}]}}
-        self.assertFalse(c._accept(no_focus, "p"))        # 1 hit in 6 games: below 35%
+        self.assertFalse(c._accept(no_focus, "p"))        # 1 hit in 8 games: below 15%
         left = [m for (m,) in con.execute("SELECT match_id FROM pending ORDER BY match_id")]
         self.assertEqual(left, ["EUW1_3"])
         self.assertEqual(c.dropped, 2)
+        con.close()
+
+
+    def test_best_pending_and_mid_players(self):
+        c, con = self._crawler()
+        con.executemany("INSERT INTO players(puuid, tier, focus_seen, focus_hits) VALUES (?, 'EMERALD', ?, ?)",
+                        [("good", 10, 8), ("weak", 10, 2)])
+        con.executemany("INSERT INTO pending(match_id, tier, added, source) VALUES (?, 'EMERALD', ?, ?)",
+                        [("EUW1_explore", 0, None), ("EUW1_weak", 1, "weak"), ("EUW1_good", 2, "good"),
+                         ("EUW1_new", 3, "nobody-yet")])
+        con.commit()
+        order = []
+        while True:
+            row = c.best_pending()
+            if not row:
+                break
+            order.append(row[0])
+            con.execute("DELETE FROM pending WHERE match_id = ?", (row[0],))
+        self.assertEqual(order, ["EUW1_good", "EUW1_new", "EUW1_weak", "EUW1_explore"])
+        match = {"info": {"participants": [
+            {"championId": 1, "puuid": "mid-a", "teamPosition": "MIDDLE"},
+            {"championId": 2, "puuid": "top-a", "teamPosition": "TOP"},
+            {"championId": 7, "puuid": "azir-player", "teamPosition": "MIDDLE"}]}}
+        self.assertTrue(c._accept(match, None))
+        mids = {p for (p,) in con.execute("SELECT puuid FROM players WHERE mid_seen = 1")}
+        self.assertEqual(mids, {"mid-a"})
         con.close()
 
 

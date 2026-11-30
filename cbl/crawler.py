@@ -261,19 +261,27 @@ class Crawler:
 # Every game costs 2 match requests (the match, to see the champions, then the timeline,
 # which has no champions). So the ceiling is 50 games per 2 minutes, reached only if almost
 # every match requested has the champion. To get close:
-#   1. a player counts only if the champion is in their top 5 by mastery (real mains);
+#   1. a player counts only if the champion is in their top 10 by mastery;
 #   2. "pinpoint": mastery says when they last played it, so first ask only for the ranked
 #      games around that time (1-3 match IDs). A hit confirms a ranked player of it;
-#   3. only confirmed players get their full history (up to 100 games) queued, and that
-#      queue is dropped as soon as their hit rate falls below 35%.
+#   3. only confirmed players get their full history (up to 100 games) queued; the queue is
+#      processed best-players-first, and a player's queue is dropped if fewer than 15% of
+#      their checked games had the champion;
+#   4. players seen in mid lane in any downloaded game are checked first (Azir is a mid);
+#   5. the match budget never sits idle: with nothing better to do, recent games of random
+#      Plat+ players are checked, and each game with the champion found confirms a player.
 PLUS_TIERS = list(TIER_WEIGHTS)
-TOP_MASTERIES = 5
-MIN_HIT_RATE = 0.35
-MIN_SEEN_FOR_RATE = 6
+TOP_MASTERIES = 10
+MIN_HIT_RATE = 0.15
+MIN_SEEN_FOR_RATE = 8
+FOCUS_PENDING_TARGET = 300
+FOCUS_ROLE = "MIDDLE"
+UNVERIFIED = "UNVERIFIED"     # tier of players met in games, until their rank is checked
+EXPLORE_RATE = 0.03           # expected share of random games with the champion
 PINPOINT_BEFORE_S = 90 * 60   # games that started up to 90 min before the last play time...
 PINPOINT_AFTER_S = 10 * 60    # ... or up to 10 min after
 PINPOINT_QUEUE_MAX = 30       # pinpoints only while the queue is short, so results come back fast
-SCREEN_VERSION = "2"          # bump to re-check players screened by an older rule
+SCREEN_VERSION = "3"          # bump to re-check players screened by an older rule
 
 
 def weighted_tier_order(rng: random.Random) -> list[str]:
@@ -332,6 +340,12 @@ class Screener:
             " ORDER BY focus_last DESC LIMIT 1", PLUS_TIERS).fetchone()
         if row:
             return row
+        # Then players seen in mid lane in downloaded games (newest first).
+        row = self.con.execute(
+            "SELECT puuid, tier FROM players WHERE screened = 0 AND mid_seen = 1"
+            " ORDER BY rowid DESC LIMIT 1").fetchone()
+        if row:
+            return row
         for tier in weighted_tier_order(self.rng):
             for _ in range(2):
                 row = self.con.execute(
@@ -358,6 +372,9 @@ class Screener:
         self.con.execute(
             "UPDATE players SET screened=1, focus_points=?, focus_share=?, focus_last=MAX(focus_last, ?)"
             " WHERE puuid=?", (points, round(share, 4), last, puuid))
+        if entry:
+            # A player met in a game whose rank we don't know yet: check it next.
+            self.con.execute("UPDATE players SET tier = NULL WHERE puuid = ? AND tier = ?", (puuid, UNVERIFIED))
         self.con.commit()
         self.checked += 1
 
@@ -378,11 +395,19 @@ class FocusCrawler(Crawler):
         self.matches_checked = 0
         self.hits = 0
         self.dropped = 0
+        self.explored = 0
 
     # -- hooks ---------------------------------------------------------------------------
     def _accept(self, match: dict, source: str | None) -> bool:
         parts = (match.get("info") or {}).get("participants") or []
         has = any(int(p.get("championId", 0)) == self.focus for p in parts)
+        # Mid laners of this (Plat+) game: likely players of a mid champion, checked first.
+        mids = [(p["puuid"], UNVERIFIED) for p in parts
+                if p.get("puuid") and (p.get("teamPosition") or "").upper() == FOCUS_ROLE
+                and int(p.get("championId", 0)) != self.focus]
+        if mids:
+            self.con.executemany("INSERT OR IGNORE INTO players(puuid, tier, mid_seen) VALUES (?, ?, 1)", mids)
+            self.con.executemany("UPDATE players SET mid_seen = 1 WHERE puuid = ?", [(m,) for m, _ in mids])
         self.matches_checked += 1
         self.hits += int(has)
         if source:
@@ -475,15 +500,43 @@ class FocusCrawler(Crawler):
         self.con.execute("UPDATE players SET stage = 2, last_crawled = ? WHERE puuid = ?", (dbm.now(), puuid))
         return self._queue(ids, tier, puuid)
 
+    def best_pending(self):
+        """Next queued match: from the player most likely to have the champion in his games.
+        (hits + 1) / (seen + 2) gives new players 50%; random exploration games come last."""
+        return self.con.execute(
+            "SELECT p.match_id, p.tier, p.source FROM pending p LEFT JOIN players pl ON pl.puuid = p.source"
+            " ORDER BY CASE WHEN p.source IS NULL THEN ?"
+            " ELSE (COALESCE(pl.focus_hits, 0) + 1.0) / (COALESCE(pl.focus_seen, 0) + 2.0) END DESC,"
+            " p.added, p.rowid"
+            " LIMIT 1", (EXPLORE_RATE,)).fetchone()
+
+    def explore(self) -> bool:
+        """Nothing better to do: queue recent games of a random Plat+ player."""
+        cutoff = dbm.now() - self.settings.recrawl_hours * 3600
+        for tier in weighted_tier_order(self.rng):
+            row = self.con.execute(
+                "SELECT puuid FROM players WHERE tier = ? AND last_crawled < ? AND focus_hits = 0"
+                " ORDER BY RANDOM() LIMIT 1", (tier, cutoff)).fetchone()
+            if not row:
+                continue
+            try:
+                ids = self.client.match_ids(row[0], start_time=dbm.now() - 7 * 86400, count=20)
+            except RiotHTTPError as err:
+                self.log(f"  match list skipped ({err})")
+                ids = []
+            self.con.execute("UPDATE players SET last_crawled = ? WHERE puuid = ?", (dbm.now(), row[0]))
+            self._queue(ids, tier, None)
+            self.explored += 1
+            return True
+        return False
+
     def step_focus(self) -> str:
         """'work' when something was done, 'wait' when waiting for the screener."""
-        row = self.con.execute(
-            "SELECT match_id, tier, source FROM pending ORDER BY added, rowid LIMIT 1").fetchone()
         pending = self.con.execute("SELECT COUNT(*) FROM pending").fetchone()[0]
-        if row and pending >= PINPOINT_QUEUE_MAX:
-            self.process_one(*row)
+        if pending >= PINPOINT_QUEUE_MAX:
+            self.process_one(*self.best_pending())
             return "work"
-        if pending < PENDING_TARGET:
+        if pending < FOCUS_PENDING_TARGET:
             cand = self.next_expand()
             if cand:
                 self.expand(*cand)
@@ -492,8 +545,10 @@ class FocusCrawler(Crawler):
         if cand:
             self.pinpoint(*cand)
             return "work"
-        if row:
-            self.process_one(*row)
+        if pending:
+            self.process_one(*self.best_pending())
+            return "work"
+        if self.explore():
             return "work"
         return "wait"
 
@@ -522,8 +577,8 @@ class FocusCrawler(Crawler):
     def _backlog(self) -> int:
         q = ",".join("?" * len(PLUS_TIERS))
         return self.con.execute(
-            f"SELECT COUNT(*) FROM players WHERE tier IS NULL OR (screened = 0 AND tier IN ({q}))",
-            PLUS_TIERS).fetchone()[0]
+            f"SELECT COUNT(*) FROM players WHERE tier IS NULL OR (screened = 0 AND tier IN ({q}))"
+            " OR (screened = 0 AND mid_seen = 1)", PLUS_TIERS).fetchone()[0]
 
     def status_line(self, start: float) -> str:
         window = dbm.now() - self.settings.crawl_days * 86400
@@ -539,9 +594,10 @@ class FocusCrawler(Crawler):
         pending = self.con.execute("SELECT COUNT(*) FROM pending").fetchone()[0]
         rate = self.stored / max(1e-9, (time.time() - start) / 3600)
         hit = f"{self.hits / self.matches_checked:.0%}" if self.matches_checked else "-"
+        mids = self.con.execute("SELECT COUNT(*) FROM players WHERE mid_seen = 1 AND screened = 0").fetchone()[0]
         return (f"[{time.strftime('%H:%M:%S')}] stored {self.stored} new ({total} total, ~{rate:.0f}/h)"
                 f" | hit rate {hit} | queued {pending} | players: {mains} play it, {confirmed} confirmed"
-                f" (checked {checked})")
+                f" (checked {checked}, mids to check {mids})")
 
     def _upgrade(self) -> None:
         """First run of this mode or of a newer player rule: clean up what the old one left."""
@@ -557,6 +613,9 @@ class FocusCrawler(Crawler):
             # the top-5 rule, and the queue that rule produced is dropped.
             self.con.execute("UPDATE players SET screened = 0 WHERE screened = 1 AND focus_points > 0")
             self.con.execute("UPDATE players SET stage = 0 WHERE focus_hits = 0")
+            # Confirmed players whose queue an older, stricter rule dropped: queue them again
+            # (games already checked are known and cost nothing).
+            self.con.execute("UPDATE players SET last_crawled = 0 WHERE focus_hits >= 1")
             dbm.set_meta(self.con, "screen_version", SCREEN_VERSION)
             changed = True
         if changed:
@@ -588,7 +647,7 @@ class FocusCrawler(Crawler):
                         self.log("Nothing left to crawl right now (all players checked recently).")
                         break
                     if not waiting_logged:
-                        self.log("  looking for players of this champion...")
+                        self.log("  waiting for the player checker...")
                         waiting_logged = True
                     time.sleep(1.0)
                 else:
