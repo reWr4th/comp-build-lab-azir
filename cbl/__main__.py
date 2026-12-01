@@ -28,7 +28,7 @@ def _ddragon(paths: Paths):
 
 
 def cmd_crawl(args, settings: Settings) -> None:
-    from .crawler import Crawler, FocusCrawler
+    from .crawler import Crawler, FocusCrawler, keep_awake, key_age_note
     from .riot import RiotClient, RiotKeyError
     paths = Paths.for_mode(False).ensure()
     try:
@@ -37,11 +37,23 @@ def cmd_crawl(args, settings: Settings) -> None:
     except RiotKeyError as err:
         sys.exit(str(err))
     con = dbm.connect(paths.db)
-    if settings.focus_champ:
-        FocusCrawler(client, con, settings, screener_client=screener_client, db_path=paths.db).run(
-            hours=args.hours, max_matches=args.max_matches)
-    else:
-        Crawler(client, con, settings).run(hours=args.hours, max_matches=args.max_matches)
+    note = key_age_note(con, settings.api_key)
+    if note:
+        print(note)
+    awake = settings.keep_awake and keep_awake(True)
+    if awake:
+        print("Keeping this PC from going to sleep while the crawler runs (the screen can still turn off).")
+    try:
+        if settings.focus_champ:
+            FocusCrawler(client, con, settings, screener_client=screener_client, db_path=paths.db).run(
+                hours=args.hours, max_matches=args.max_matches)
+        else:
+            crawler = Crawler(client, con, settings)
+            crawler.error_log = paths.base / "crawler_errors.log"
+            crawler.run(hours=args.hours, max_matches=args.max_matches)
+    finally:
+        if awake:
+            keep_awake(False)
 
 
 def cmd_build(args, settings: Settings) -> None:

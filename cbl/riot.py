@@ -9,6 +9,7 @@ updates them from the headers, keeps a little safety margin, and waits for
 """
 from __future__ import annotations
 
+import http.client
 import json
 import sys
 import threading
@@ -21,6 +22,11 @@ from typing import Callable
 
 DEFAULT_APP_LIMITS = [(20, 1.0), (100, 120.0)]
 USER_AGENT = "comp-build-lab/0.1 (personal research)"
+MAX_DELAY = 60            # longest wait between two tries of a request
+GARBLED_TRIES = 5         # an answer cut off or garbled on the way: try this many times
+SERVER_ERROR_TRIES = 10   # Riot server errors (5xx): about 6 minutes of tries
+RATE_LIMIT_TRIES = 20     # 429 "wait": honour Retry-After this many times
+OFFLINE_TRIES = 64        # no connection: keep trying for about an hour (one try a minute)
 
 
 class RiotKeyError(RuntimeError):
@@ -150,11 +156,20 @@ class RiotClient:
 
     # -- requests ---------------------------------------------------------------------
     def get(self, host: str, path: str, params: dict | None = None, method: str | None = None):
-        """GET https://{host}.api.riotgames.com{path}. Returns parsed JSON, or None on 404."""
+        """GET https://{host}.api.riotgames.com{path}. Returns parsed JSON, or None on 404.
+
+        Never lets a network problem escape as anything but RiotHTTPError / RiotKeyError:
+        - no answer at all (no connection, Wi-Fi drop, PC waking up): waits and tries again
+          for about an hour, then gives up on this request only (RiotHTTPError(0)), so one
+          request that never gets an answer can't hold up the crawler for longer;
+        - an answer cut off or garbled on the way: tries GARBLED_TRIES times, then raises
+          RiotHTTPError(0) so the caller skips just this request;
+        - Riot server errors: SERVER_ERROR_TRIES tries, then RiotHTTPError."""
         method = method or path
         query = ("?" + urllib.parse.urlencode(params)) if params else ""
         url = f"https://{host}.api.riotgames.com{path}{query}"
-        attempt = 0
+        attempt = server_errors = garbled = offline = 0
+        offline_since = 0.0
         while True:
             attempt += 1
             self.seconds_waited += self._app_limiter(host).acquire()
@@ -165,10 +180,7 @@ class RiotClient:
                 "X-Riot-Token": self.api_key, "User-Agent": USER_AGENT,
                 "Accept": "application/json"})
             try:
-                with self.opener(req, timeout=20) as resp:
-                    self.requests_made += 1
-                    self._update_limits(host, method, resp.headers)
-                    return json.loads(resp.read().decode("utf-8"))
+                resp = self.opener(req, timeout=20)
             except urllib.error.HTTPError as err:
                 self.requests_made += 1
                 status = err.code
@@ -180,31 +192,53 @@ class RiotClient:
                         f"Riot API refused the key (HTTP {status}). Development keys expire "
                         "every 24 hours: regenerate it on developer.riotgames.com and update "
                         "RIOT_API_KEY in .env, then run the command again.") from None
-                if status == 429:
+                if status == 429 and attempt <= RATE_LIMIT_TRIES:
                     retry = float(headers.get("Retry-After") or 5)
                     kind = headers.get("X-Rate-Limit-Type", "unknown")
                     self.log(f"  rate limited ({kind}), waiting {retry:.0f}s")
                     self._app_limiter(host).penalize(retry)
-                    if attempt <= 8:
-                        continue
-                if 500 <= status < 600 and attempt <= 6:
-                    delay = min(60, 2 ** attempt)
-                    self.log(f"  Riot server error {status}, retrying in {delay}s")
-                    self.sleep(delay)
                     continue
+                if 500 <= status < 600:
+                    server_errors += 1
+                    if server_errors < SERVER_ERROR_TRIES:
+                        delay = min(MAX_DELAY, 2 ** server_errors)
+                        self.log(f"  Riot server error {status}, retrying in {delay}s")
+                        self.sleep(delay)
+                        continue
                 body = ""
                 try:
                     body = err.read().decode("utf-8", "replace")
                 except Exception:
                     pass
                 raise RiotHTTPError(status, url, body) from None
-            except (urllib.error.URLError, TimeoutError, ConnectionError) as err:
-                if attempt <= 6:
-                    delay = min(60, 2 ** attempt)
-                    self.log(f"  network error ({err}), retrying in {delay}s")
-                    self.sleep(delay)
-                    continue
-                raise
+            except (http.client.HTTPException, OSError) as err:
+                # No answer at all: no connection right now. Wait for it to come back.
+                offline += 1
+                if offline >= OFFLINE_TRIES:
+                    raise RiotHTTPError(0, url, f"no answer after {offline} tries ({err})") from None
+                offline_since = offline_since or time.monotonic()
+                delay = min(MAX_DELAY, 2 ** min(offline, 6))
+                down = (time.monotonic() - offline_since) / 60
+                self.log(f"  network error ({err}), retrying in {delay}s"
+                         + (f" (no connection for {down:.0f} min)" if down >= 1 else ""))
+                self.sleep(delay)
+                continue
+            try:
+                with resp:
+                    self.requests_made += 1
+                    self._update_limits(host, method, resp.headers)
+                    body = resp.read()
+                return json.loads(body.decode("utf-8"))
+            except (http.client.HTTPException, OSError, ValueError) as err:
+                # The answer was cut off or garbled on the way (or the connection broke in
+                # the middle of it): try again a few times, then give up on this request only.
+                garbled += 1
+                if garbled >= GARBLED_TRIES:
+                    raise RiotHTTPError(0, url, f"answer cut off or garbled {garbled} times ({err})") from None
+                delay = min(MAX_DELAY, 2 ** garbled)
+                self.log(f"  download cut off or garbled ({str(err)[:80]}), retrying in {delay}s")
+                self.sleep(delay)
+                continue
 
     # -- endpoints --------------------------------------------------------------------
     def league_entries(self, tier: str, division: str, page: int, queue: str = "RANKED_SOLO_5x5"):

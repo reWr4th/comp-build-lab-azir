@@ -15,11 +15,13 @@ Both are resumable: stop with Ctrl+C and start again any time.
 """
 from __future__ import annotations
 
+import hashlib
 import random
 import sqlite3
 import sys
 import threading
 import time
+import traceback
 from pathlib import Path
 
 from . import db as dbm
@@ -38,6 +40,71 @@ TIER_WEIGHTS = {"PLATINUM": 0.42, "EMERALD": 0.36, "DIAMOND": 0.16,
                 "MASTER": 0.045, "GRANDMASTER": 0.01, "CHALLENGER": 0.005}
 
 
+# -- keeping long runs alive ------------------------------------------------------------
+def report_error(log, path: Path | None, where: str, err: BaseException) -> None:
+    """An unexpected error the crawler survives: one line on screen, the full details in
+    data/crawler_errors.log (send that file if something looks wrong)."""
+    log(f"  {where}: unexpected error ({type(err).__name__}: {str(err)[:150]}), carrying on"
+        + (f" (details in data/{path.name})" if path else ""))
+    if path:
+        try:
+            with open(path, "a", encoding="utf-8") as f:
+                f.write(f"--- {time.strftime('%Y-%m-%d %H:%M:%S')} {where}\n")
+                f.write("".join(traceback.format_exception(type(err), err, err.__traceback__)))
+        except OSError:
+            pass
+
+
+def _busy(err: BaseException) -> bool:
+    """The database is busy for a moment (the other thread is writing)."""
+    msg = str(err).lower()
+    return isinstance(err, sqlite3.OperationalError) and ("locked" in msg or "busy" in msg)
+
+
+def _rollback(con: sqlite3.Connection) -> None:
+    try:
+        con.rollback()
+    except sqlite3.Error:
+        pass
+
+
+def keep_awake(on: bool) -> bool:
+    """Windows: stop the PC from going to sleep while the crawler runs (the screen can still
+    turn off). Ends by itself when the crawler stops. Does nothing on other systems."""
+    if sys.platform != "win32":
+        return False
+    try:
+        import ctypes
+        es_continuous, es_system_required = 0x80000000, 0x00000001
+        flags = es_continuous | (es_system_required if on else 0)
+        return bool(ctypes.windll.kernel32.SetThreadExecutionState(flags))
+    except Exception:
+        return False
+
+
+def key_age_note(con: sqlite3.Connection, api_key: str) -> str | None:
+    """Development keys stop working 24 h after they are created. Remember when this key was
+    first used here (only a fingerprint of it is stored) and say how long it can have left."""
+    fingerprint = hashlib.sha256(api_key.encode("utf-8")).hexdigest()[:12]
+    if dbm.get_meta(con, "key_fingerprint") != fingerprint:
+        dbm.set_meta(con, "key_fingerprint", fingerprint)
+        dbm.set_meta(con, "key_first_used", dbm.now())
+        con.commit()
+        return None
+    hours = (dbm.now() - int(dbm.get_meta(con, "key_first_used", "0") or 0)) / 3600
+    if hours < 1:
+        return None
+    if hours >= 24:
+        return (f"Note: this API key was first used here {hours:.0f} h ago. Development keys stop working "
+                "24 h after you create them, so it has probably expired: create a new one on "
+                "developer.riotgames.com and put it in .env.")
+    note = (f"Note: this API key was first used here {hours:.0f} h ago. Development keys stop working "
+            f"24 h after you create them, so it has at most ~{24 - hours:.0f} h left.")
+    if hours > 14:
+        note += " For a long run (overnight), create a new key on developer.riotgames.com first."
+    return note
+
+
 class Crawler:
     def __init__(self, client: RiotClient, con: sqlite3.Connection, settings: Settings,
                  log=None, rng: random.Random | None = None):
@@ -48,6 +115,7 @@ class Crawler:
         self.rng = rng or random.Random()
         self.stored = 0
         self.skipped = 0
+        self.error_log: Path | None = None   # where report_error writes the details
 
     # -- players --------------------------------------------------------------------
     def _add_players(self, entries, tier: str) -> int:
@@ -172,6 +240,13 @@ class Crawler:
             self._process(match_id, tier, source)
         except RiotHTTPError as err:
             self._skip(match_id, f"http {err.status}")
+        except (RiotKeyError, sqlite3.OperationalError):
+            raise
+        except Exception as err:
+            # Something unexpected in this game's data (or a bug): skip just this game.
+            _rollback(self.con)
+            report_error(self.log, self.error_log, f"game {match_id}", err)
+            self._skip(match_id, f"error {type(err).__name__}: {err}"[:200])
 
     def _accept(self, match: dict, source: str | None) -> bool:
         """Hook for FocusCrawler: return False to skip a match before its timeline is fetched."""
@@ -232,6 +307,7 @@ class Crawler:
         start = time.time()
         last_log = 0.0
         self.log("Starting crawler (Ctrl+C to stop; it resumes where it left off).")
+        errors = 0
         try:
             self.seed_apex()
             while True:
@@ -241,9 +317,20 @@ class Crawler:
                 if max_matches and self.stored >= max_matches:
                     self.log("Match limit reached.")
                     break
-                if not self.step():
-                    self.log("Nothing left to crawl right now (all players checked recently).")
-                    break
+                try:
+                    if not self.step():
+                        self.log("Nothing left to crawl right now (all players checked recently).")
+                        break
+                    errors = 0
+                except RiotKeyError:
+                    raise
+                except Exception as err:
+                    _rollback(self.con)
+                    if not _busy(err):
+                        errors += 1
+                        report_error(self.log, self.error_log, "crawler", err)
+                    time.sleep(2.0 if _busy(err) else min(60, 5 * errors))
+                    continue
                 if time.time() - last_log > 30:
                     last_log = time.time()
                     c = dbm.counts(self.con)
@@ -341,9 +428,9 @@ class Screener:
         """Players met in focus games: is their solo queue rank Plat+?"""
         try:
             entries = self.client.league_by_puuid(puuid)
-        except RiotHTTPError:
-            entries = []
-        tier = next((e.get("tier") for e in entries if e.get("queueType") == RANKED_SOLO_QUEUE), None)
+            tier = next((e.get("tier") for e in entries if e.get("queueType") == RANKED_SOLO_QUEUE), None)
+        except (RiotHTTPError, AttributeError, TypeError):   # no answer, or an odd one
+            tier = None
         self.con.execute("UPDATE players SET tier=? WHERE puuid=?", (tier or "UNRANKED", puuid))
         self.con.commit()
 
@@ -377,12 +464,12 @@ class Screener:
         """Is the champion in the player's top 5 by mastery? Store points, share, last play."""
         try:
             top = self.client.top_masteries(puuid, TOP_MASTERIES) or []
-        except RiotHTTPError:
-            top = []
-        total = sum(int(m.get("championPoints", 0) or 0) for m in top)
-        entry = next((m for m in top if int(m.get("championId", 0)) == self.focus), None)
-        points = int((entry or {}).get("championPoints", 0) or 0)
-        last = int((entry or {}).get("lastPlayTime", 0) or 0) // 1000
+            total = sum(int(m.get("championPoints", 0) or 0) for m in top)
+            entry = next((m for m in top if int(m.get("championId", 0) or 0) == self.focus), None)
+            points = int((entry or {}).get("championPoints", 0) or 0)
+            last = int((entry or {}).get("lastPlayTime", 0) or 0) // 1000
+        except (RiotHTTPError, AttributeError, TypeError, ValueError):   # no answer, or an odd one
+            total, entry, points, last = 0, None, 0, 0
         share = points / total if entry and total else 0.0
         self.con.execute(
             "UPDATE players SET screened=1, focus_points=?, focus_share=?, focus_last=MAX(focus_last, ?)"
@@ -405,6 +492,8 @@ class FocusCrawler(Crawler):
         self.screener_client = screener_client or client
         self.db_path = db_path
         self.idle_wait = idle_wait
+        self.error_log = Path(db_path).parent / "crawler_errors.log"
+        self.error_wait = 5.0   # seconds to wait after an unexpected error (more if it repeats)
         self.stop = threading.Event()
         self.state = {"exhausted": False, "error": None, "checked": 0}
         self.matches_checked = 0
@@ -588,16 +677,27 @@ class FocusCrawler(Crawler):
         con = dbm.connect(self.db_path)
         sc = Screener(self.screener_client, con, self.settings, self.focus, log=self.log,
                       rng=random.Random(self.rng.random()))
+        errors = 0
+        apex_tried = False
         try:
-            sc.ladder.seed_apex()
             while not self.stop.is_set():
                 try:
+                    if not apex_tried:
+                        apex_tried = True    # once per run, even if it fails
+                        sc.ladder.seed_apex()
                     did = sc.step()
-                except sqlite3.OperationalError as err:
-                    if "locked" not in str(err).lower() and "busy" not in str(err).lower():
-                        raise
-                    con.rollback()
-                    self.stop.wait(2.0)   # the database is busy for a moment: try again
+                    errors = 0
+                except RiotKeyError:
+                    raise
+                except Exception as err:
+                    _rollback(con)
+                    if _busy(err):
+                        self.stop.wait(2.0)   # the database is busy for a moment: try again
+                        continue
+                    # Anything else: note it, wait a little (longer if it repeats), carry on.
+                    errors += 1
+                    report_error(self.log, self.error_log, "player checker", err)
+                    self.stop.wait(min(120, 2 * self.error_wait * errors))
                     continue
                 if did:
                     self.state["exhausted"] = False
@@ -607,7 +707,7 @@ class FocusCrawler(Crawler):
                     self.stop.wait(self.idle_wait)
         except RiotKeyError as err:
             self.state["error"] = str(err)
-        except Exception as err:  # keep the main thread informed
+        except Exception as err:  # only if reporting the error itself failed
             self.state["error"] = f"The player checker stopped: {err}"
         finally:
             self.state["exhausted"] = True
@@ -677,6 +777,7 @@ class FocusCrawler(Crawler):
         thread.start()
         waiting_logged = False
         last_pool = 0.0
+        errors = 0
         try:
             while True:
                 if self.state["error"]:
@@ -690,29 +791,41 @@ class FocusCrawler(Crawler):
                     break
                 try:
                     result = self.step_focus()
-                except sqlite3.OperationalError as err:
-                    if "locked" not in str(err).lower() and "busy" not in str(err).lower():
-                        raise
-                    self.con.rollback()
-                    time.sleep(2.0)   # the database is busy for a moment: try again
+                    if result == "wait":
+                        if self.state["exhausted"] and self._backlog() == 0 and self.step_focus() == "wait":
+                            self.log("Nothing left to crawl right now (all players checked recently).")
+                            break
+                        if not waiting_logged:
+                            self.log("  waiting for the player checker...")
+                            waiting_logged = True
+                        time.sleep(1.0)
+                    else:
+                        waiting_logged = False
+                    errors = 0
+                except RiotKeyError:
+                    raise
+                except Exception as err:
+                    _rollback(self.con)
+                    if _busy(err):
+                        time.sleep(2.0)   # the database is busy for a moment: try again
+                        continue
+                    # Anything else: note it, wait a little (longer if it repeats), carry on.
+                    errors += 1
+                    report_error(self.log, self.error_log, "crawler", err)
+                    time.sleep(min(60, self.error_wait * errors))
                     continue
-                if result == "wait":
-                    if self.state["exhausted"] and self._backlog() == 0 and self.step_focus() == "wait":
-                        self.log("Nothing left to crawl right now (all players checked recently).")
-                        break
-                    if not waiting_logged:
-                        self.log("  waiting for the player checker...")
-                        waiting_logged = True
-                    time.sleep(1.0)
-                else:
-                    waiting_logged = False
                 if time.time() - last_log > 30:
                     last_log = time.time()
-                    self.log(self.status_line(start))
-                    if time.time() - last_pool >= POOL_LOG_S:
-                        last_pool = time.time()
-                        for line in self.pool_lines():
-                            self.log(line)
+                    try:
+                        self.log(self.status_line(start))
+                        if time.time() - last_pool >= POOL_LOG_S:
+                            last_pool = time.time()
+                            for line in self.pool_lines():
+                                self.log(line)
+                    except Exception as err:   # a status line must never stop the crawler
+                        _rollback(self.con)
+                        if not _busy(err):
+                            report_error(self.log, self.error_log, "status line", err)
         except KeyboardInterrupt:
             self.log("\nStopped. Run the same command to continue.")
         except RiotKeyError as err:

@@ -223,7 +223,9 @@ crawler  ──►  SQLite (data/cbl.db)  ──►  build  ──►  data/stat
   ranked match IDs (Match-V5), then each match with Azir + its timeline. It stores only
   what the pipeline needs: participants (champion, role, runes, spells, win), per-minute
   team counters, per-minute gold of each player, and every purchase with its time.
-  Resumable; honours Riot's rate-limit headers and `Retry-After`.
+  Resumable; honours Riot's rate-limit headers and `Retry-After`; re-downloads answers that
+  arrive cut off, waits out lost connections, and logs (rather than stops on) anything
+  unexpected in `data/crawler_errors.log`.
 - **Build** (`python -m cbl build`): trains the WP model, derives the decision records,
   computes the stats files. Re-run any time; it never needs the Riot API.
 - **Server** (`python -m cbl serve`): Python standard library only, serves the web UI and

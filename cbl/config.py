@@ -65,6 +65,7 @@ class Settings:
     stats_patches: int = 2         # build stats from the N most recent patches
     min_games: int = 150           # min games for a champion-role to get a stats file
     live_insecure: bool = False    # skip cert check for the local game client (127.0.0.1 only)
+    keep_awake: bool = True        # Windows: keep the PC from sleeping while the crawler runs
 
     @classmethod
     def from_env(cls) -> "Settings":
@@ -80,6 +81,7 @@ class Settings:
             stats_patches=_int("STATS_PATCHES", 2),
             min_games=_int("MIN_GAMES", 150),
             live_insecure=os.environ.get("LIVE_INSECURE_LOCALHOST", "0").strip() == "1",
+            keep_awake=os.environ.get("KEEP_AWAKE", "1").strip() != "0",
         )
 
 

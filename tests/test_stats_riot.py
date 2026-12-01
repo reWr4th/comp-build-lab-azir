@@ -1,3 +1,4 @@
+import http.client
 import io
 import unittest
 import urllib.error
@@ -5,7 +6,8 @@ from email.message import Message
 
 import numpy as np
 
-from cbl.riot import RiotClient, RiotKeyError, SlidingWindowLimiter, parse_limits
+from cbl import riot
+from cbl.riot import RiotClient, RiotHTTPError, RiotKeyError, SlidingWindowLimiter, parse_limits
 from cbl.stats import decision, eb_shrink, exclusive_pairs
 
 
@@ -154,6 +156,52 @@ class ClientTest(unittest.TestCase):
     def test_bad_key(self):
         with self.assertRaises(RiotKeyError):
             RiotClient("")
+
+    # -- what would stop an overnight run --------------------------------------------------
+    def test_cut_off_download_is_downloaded_again(self):
+        # the crash seen on 1 Dec 2026: a timeline cut off in the middle (invalid JSON)
+        c, calls, sleeps = self.make([FakeResp(b'{"info": {"frames": [1, 2', {}),
+                                      FakeResp(b'{"info": {"frames": [1, 2]}}', {})])
+        self.assertEqual(c.timeline("EUW1_1"), {"info": {"frames": [1, 2]}})
+        self.assertEqual(len(calls), 2)
+
+    def test_connection_broken_during_download_is_retried(self):
+        class Broken(FakeResp):
+            def read(self, *a):
+                raise http.client.IncompleteRead(b'{"info"')
+        c, calls, _ = self.make([Broken(b"", {}), FakeResp(b'{"ok": 1}', {})])
+        self.assertEqual(c.match("EUW1_1"), {"ok": 1})
+
+    def test_garbled_answers_skip_only_that_request(self):
+        c, calls, _ = self.make([FakeResp(b'{"info": [', {}) for _ in range(riot.GARBLED_TRIES)])
+        with self.assertRaises(RiotHTTPError) as ctx:
+            c.timeline("EUW1_1")
+        self.assertEqual(ctx.exception.status, 0)
+        self.assertEqual(len(calls), riot.GARBLED_TRIES)
+
+    def test_waits_for_the_connection_to_come_back(self):
+        down = [urllib.error.URLError("no internet") for _ in range(30)]   # ~25 minutes offline
+        c, calls, sleeps = self.make(down + [FakeResp(b'["EUW1_1"]', {})])
+        self.assertEqual(c.match_ids("abc"), ["EUW1_1"])
+        self.assertEqual(len(calls), 31)
+        self.assertLessEqual(max(sleeps), riot.MAX_DELAY)
+        self.assertGreater(sum(w for w in sleeps if w >= 2), 20 * 60)
+
+    def test_a_request_that_never_gets_an_answer_is_given_up_after_an_hour(self):
+        c, calls, sleeps = self.make([ConnectionResetError("dropped") for _ in range(riot.OFFLINE_TRIES)])
+        with self.assertRaises(RiotHTTPError) as ctx:
+            c.match("EUW1_1")
+        self.assertEqual(ctx.exception.status, 0)
+        waits = sum(w for w in sleeps if w >= 2)      # the retry waits (the rest: rate limiter)
+        self.assertGreater(waits, 55 * 60)
+        self.assertLess(waits, 65 * 60)
+
+    def test_server_errors_give_up_after_a_while(self):
+        c, calls, sleeps = self.make([http_error(503) for _ in range(riot.SERVER_ERROR_TRIES)])
+        with self.assertRaises(RiotHTTPError) as ctx:
+            c.match("EUW1_1")
+        self.assertEqual(ctx.exception.status, 503)
+        self.assertEqual(len(calls), riot.SERVER_ERROR_TRIES)
 
 
 if __name__ == "__main__":

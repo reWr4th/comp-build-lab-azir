@@ -129,6 +129,19 @@ games would show the true share, and those cost match requests.
 A **development key expires every 24 hours**: when the crawler stops with a key error,
 regenerate the key on developer.riotgames.com, paste it into `.env`, and start again.
 
+### Leaving it running overnight
+
+- A download that arrives cut off or garbled is downloaded again (up to 5 times); if it
+  still fails, only that game is skipped.
+- If the internet drops (Wi-Fi, router restart), the crawler waits and carries on when it
+  is back. Riot server errors are retried for about 6 minutes.
+- Anything unexpected is written to `data/crawler_errors.log` and the crawler carries on
+  (look there if you see `unexpected error` lines).
+- On Windows it keeps the PC from going to sleep while it runs (the screen can still turn
+  off; closing a laptop's lid still puts it to sleep). `KEEP_AWAKE=0` in `.env` turns this off.
+- The one thing that still stops it is the API key. When it starts, the crawler says how
+  long ago the key was first used; if it's more than ~14 hours, create a new key first.
+
 ## Build the stats and open the app
 
 ```
