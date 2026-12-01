@@ -27,16 +27,47 @@ match comes first), so the ceiling is 50 Azir games per 2 minutes. To approach i
    within the crawl window (28 days), ask only for the ranked games that started between 90
    minutes before and 10 minutes after that last play time (1-3 IDs). Each match is
    downloaded; the timeline only if Azir is in it. A hit confirms a ranked Azir player.
-3. **Expand**: confirmed players (and Azir players met in stored games) get up to 100 ranked
-   match IDs queued. The queue is processed best first, by (hits + 1) / (checked + 2) of the
-   player it came from. After 8 checked games, a player below a 15% hit rate has the rest of
-   his queue dropped and is not revisited; good players are revisited after 48 hours.
+3. **Expand**: confirmed players (and Azir players met in stored games) get up to 300 ranked
+   match IDs queued (3 pages of 100). The queue is processed best first, by (hits + 1) /
+   (checked + 2) of the player it came from. After 8 checked games, a player below a 15% hit
+   rate has the rest of his queue dropped and is not revisited; good players are revisited
+   after 48 hours (12 hours if at least half of their games have Azir).
 4. **Explore when idle**: with no queue and no player to follow, 20 recent ranked games of a
    random Plat+ player are queued (lowest priority). ~3% of random games have Azir, and each
    one stored adds a confirmed Azir player, so the match budget is never wasted waiting.
 5. Stats files are built only for Azir (all roles with enough games). The roles of every
    other champion are still recorded, so the app can pre-select your laner.
 6. The app has Azir selected and locked as your champion.
+
+**Ranks.** Tiers are picked with fixed weights (Platinum 42%, Emerald 36%, Diamond 16%,
+Master 4.5%, Grandmaster 1%, Challenger 0.5%) for ladder checks, expansions, pinpoints and
+exploring. Diamond+ is about 13% of Plat+ players (late 2026) but gets 22% because Azir is
+played more there; population weights were considered and rejected because they would move
+checks from where Azir players are most common to where they are rarest.
+
+**Pool status** (`cbl/pool.py`, printed every 15 minutes and by `status`): the share of all
+Plat+ EUW ranked games of the crawl window that the crawler has downloaded and checked
+(stored with Azir + skipped without). Skipped games keep no date, but match IDs grow with
+time, so the newest stored game older than the window marks the cut among skipped IDs too.
+Riot can't list games by rank, so the pool size is estimated per rank group as
+`players × ranked games per player per day × days / 10`:
+
+- players: every Plat+ division's size, found by binary search for its last ladder page
+  (~20 requests per division), plus the three apex lists; redone every 3 days;
+- games per day: 3 random pages per division (and the apex lists) give a sample of players
+  with their wins + losses, read again by PUUID a day later (ratio estimate, kept 30 days).
+
+The meter runs in the player checker's thread, sends only platform requests, at most one
+every 10 s, and only while at least 10 players found to play Azir wait for the crawler (the
+checker is ahead, so the time it takes isn't needed). With the meter off, the crawler sends
+exactly the same requests as before (checked in a simulation).
+
+Two ways to estimate the share of all *Azir* games stored were tried and rejected, because
+the crawler's own downloads are not a random sample of games: counting how often Azir games
+in other players' histories were already stored (capture-recapture) re-finds the crawler's
+own neighbourhood and said 99% when the truth was 10%; measuring the Azir share in the
+downloaded games misses the Azir games already stored (they are skipped) and came out ~40%
+low. A correct share needs random games, which cost match requests.
 
 ---
 

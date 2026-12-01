@@ -27,7 +27,7 @@ close, this version:
 2. **Pinpoints before downloading a history.** Mastery says when the player last played
    Azir, so the crawler first asks only for that player's ranked games around that time
    (1-3 matches). If one has Azir, the player is confirmed as a ranked Azir player.
-3. **Downloads histories only of confirmed players** (up to 100 games each), processes the
+3. **Downloads histories only of confirmed players** (up to 300 games each), processes the
    queue best players first, and drops a player's queue if fewer than 15% of their checked
    games had Azir.
 4. Azir players met in any downloaded game are added too (after checking they're Plat+).
@@ -89,6 +89,43 @@ python -m cbl status
 
 It shows how many games with Azir you have, per role, and how many Azir players were found.
 
+### Ranks
+
+The player checker and the crawler split their picks between tiers: Platinum 42%, Emerald
+36%, Diamond 16%, Master+ 6%. Diamond and Master+ get more than their share of Plat+ players
+(about 11% and 2% in late 2026) because Azir is played more there. Master, Grandmaster and
+Challenger are each one list, downloaded whole when the crawler starts (every 3 days), so
+during a run you only see `ladder ... page N` lines for Platinum, Emerald and Diamond, and
+fewer for Diamond because it is smaller.
+
+### Pool status
+
+Every 15 minutes the crawler prints a pool status, for example:
+
+```
+Pool status: 1.84% of the total matches pool have already been analyzed (61,200 of ~3,330,000 Plat+ ranked games from the last 28 days, 9,870 of them with Azir; likely 1.67% to 2.05%)
+  Azir games by rank: Plat 38%, Emerald 35%, Diamond 20%, Master+ 7% | all Plat+ games: Plat 47%, Emerald 37%, Diamond 13%, Master+ 3%
+```
+
+The pool is every Plat+ EUW ranked game of the last 28 days. "Analyzed" means the crawler
+downloaded the game and checked it for Azir; games without Azir are skipped. The percentage
+stays small on purpose, because the crawler only opens games that are likely to have Azir.
+Riot can't count games by rank, so the size of the pool is estimated from two measurements:
+
+- **players per rank**: the player checker counts every Plat+ ladder (it looks for the last
+  page of each division);
+- **games per day**: it reads the wins + losses of a random sample of ladder players, and
+  again a day later.
+
+It never uses the match requests, and the player checker only spends time on it while Azir
+players it found are already waiting for the crawler, so it doesn't slow the crawler down.
+The first number appears after about a day (the second reading of the sample); until then
+the line says what is still being measured. `python -m cbl status` shows it too.
+
+What share of *all* Azir games you have can't be measured this way: the crawler skips games
+it already has, so the games it downloads contain fewer Azir games than average. Only random
+games would show the true share, and those cost match requests.
+
 A **development key expires every 24 hours**: when the crawler stops with a key error,
 regenerate the key on developer.riotgames.com, paste it into `.env`, and start again.
 
@@ -117,7 +154,7 @@ choose the 5 enemies and press **Optimize my build and runes for this game**.
 | Command | What it does |
 |---|---|
 | `python -m cbl crawl` | Collect Plat+ EUW ranked games with Azir (`--hours 8`, `--max-matches 5000`) |
-| `python -m cbl status` | Games stored, games with Azir per role, Azir players found |
+| `python -m cbl status` | Games stored, games with Azir per role, Azir players found, pool status |
 | `python -m cbl build` | Train the model and compute the Azir stats (`--patches 2`, `--min-games 150`) |
 | `python -m cbl serve` | Start the app (`--lan` for your phone, `--port 8000`) |
 | `python -m cbl demo` | Create made-up Azir games to try the interface |

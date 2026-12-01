@@ -77,6 +77,16 @@ CREATE TABLE IF NOT EXISTS matches (
 );
 CREATE INDEX IF NOT EXISTS matches_patch ON matches(patch);
 
+-- Pool status (cbl/pool.py): size of each Plat+ ladder (division '' for the apex lists) and
+-- a sample of ladder players whose wins + losses are read twice, a day apart.
+CREATE TABLE IF NOT EXISTS pool_ladder (
+    tier TEXT, division TEXT, size INTEGER, last_page INTEGER, measured INTEGER, sampled INTEGER DEFAULT 0,
+    PRIMARY KEY (tier, division)
+);
+CREATE TABLE IF NOT EXISTS pool_activity (
+    puuid TEXT PRIMARY KEY, tier TEXT, games0 INTEGER, t0 INTEGER, games1 INTEGER, t1 INTEGER
+);
+
 CREATE TABLE IF NOT EXISTS participants (
     match_id TEXT,
     pid INTEGER,
@@ -111,6 +121,7 @@ LATE_INDEXES = """
 CREATE INDEX IF NOT EXISTS players_screen ON players(tier, screened);
 CREATE INDEX IF NOT EXISTS players_focus ON players(focus_last);
 CREATE INDEX IF NOT EXISTS players_mid ON players(mid_seen, screened);
+CREATE INDEX IF NOT EXISTS matches_created ON matches(created);
 """
 
 

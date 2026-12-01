@@ -102,6 +102,9 @@ def cmd_status(args, settings: Settings) -> None:
                             (window,)).fetchone()[0]
         checked = con.execute("SELECT COUNT(*) FROM players WHERE screened = 1").fetchone()[0]
         print(f"Players who played it lately: {found} (players checked: {checked})")
+        from .pool import pool_lines
+        for line in pool_lines(con, f, settings.crawl_days):
+            print(line)
 
 
 def cmd_demo(args, settings: Settings) -> None:

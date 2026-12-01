@@ -23,14 +23,17 @@ import time
 from pathlib import Path
 
 from . import db as dbm
+from . import pool
 from .config import APEX_TIERS, DIVISION_TIERS, DIVISIONS, RANKED_SOLO_QUEUE, Settings
 from .parse import PARSER_VERSION, SkipMatch, check_match, parse
 from .riot import RiotClient, RiotHTTPError, RiotKeyError
 
 PENDING_TARGET = 150   # keep about this many match IDs queued
 APEX_REFRESH_S = 3 * 24 * 3600
-# Rough share of each tier among Platinum+ players. Players are picked with these weights so
-# the games mirror the Plat+ population instead of being dominated by the apex ladders.
+# Share of the player picks given to each tier (ladder checks, history downloads), so every
+# Plat+ tier is covered instead of the apex ladders dominating. Diamond and Master+ get a
+# bit more than their share of Plat+ players (about 11% and 2% in late 2026): Azir is played
+# more there, so these weights likely find more of his games than population shares would.
 TIER_WEIGHTS = {"PLATINUM": 0.42, "EMERALD": 0.36, "DIAMOND": 0.16,
                 "MASTER": 0.045, "GRANDMASTER": 0.01, "CHALLENGER": 0.005}
 
@@ -289,6 +292,7 @@ EXPAND_PAGES = 3              # read up to 300 ranked games of a confirmed playe
 FAST_REVISIT_S = 12 * 3600    # players with >= 50% games with the champion: re-check after 12 h
 FAST_REVISIT_RATE = 0.5
 SCREEN_VERSION = "3"          # bump to re-check players screened by an older rule
+POOL_LOG_S = 15 * 60          # print the pool status (cbl/pool.py) every 15 minutes
 
 
 def weighted_tier_order(rng: random.Random) -> list[str]:
@@ -316,9 +320,13 @@ class Screener:
         self.log = log or (lambda msg: print(msg, flush=True))
         self.ladder = Crawler(client, con, settings, log=self.log, rng=self.rng)
         self.checked = 0
+        # pool status measurements: only when the checker is ahead (see cbl/pool.py)
+        self.meter = pool.PoolMeter(client, con, settings, log=self.log)
 
     def step(self) -> bool:
         """One check. Returns False when there is nobody left to check."""
+        if self.meter.step():
+            return True
         row = self.con.execute("SELECT puuid FROM players WHERE tier IS NULL LIMIT 1").fetchone()
         if row:
             self.check_rank(row[0])
@@ -404,6 +412,9 @@ class FocusCrawler(Crawler):
         self.dropped = 0
         self.explored = 0
         self._rate_hist: list[tuple[float, int]] = []
+
+    def pool_lines(self) -> list[str]:
+        return pool.pool_lines(self.con, self.focus, self.settings.crawl_days)
 
     # -- hooks ---------------------------------------------------------------------------
     def _accept(self, match: dict, source: str | None) -> bool:
@@ -665,6 +676,7 @@ class FocusCrawler(Crawler):
         thread = threading.Thread(target=self._screener_loop, name="screener", daemon=True)
         thread.start()
         waiting_logged = False
+        last_pool = 0.0
         try:
             while True:
                 if self.state["error"]:
@@ -697,6 +709,10 @@ class FocusCrawler(Crawler):
                 if time.time() - last_log > 30:
                     last_log = time.time()
                     self.log(self.status_line(start))
+                    if time.time() - last_pool >= POOL_LOG_S:
+                        last_pool = time.time()
+                        for line in self.pool_lines():
+                            self.log(line)
         except KeyboardInterrupt:
             self.log("\nStopped. Run the same command to continue.")
         except RiotKeyError as err:
