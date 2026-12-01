@@ -238,8 +238,8 @@ class RiotClient:
                         method="league-by-puuid") or []
 
     def match_ids(self, puuid: str, start_time: int | None = None, count: int = 20,
-                  queue: int = 420, end_time: int | None = None):
-        params = {"queue": queue, "type": "ranked", "start": 0, "count": count}
+                  queue: int = 420, end_time: int | None = None, start: int = 0):
+        params = {"queue": queue, "type": "ranked", "start": int(start), "count": count}
         if start_time:
             params["startTime"] = int(start_time)
         if end_time:

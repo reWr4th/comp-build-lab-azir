@@ -56,7 +56,7 @@ class FakeRiot:
         self.rank_checked.append(puuid)
         return [{"queueType": "RANKED_FLEX_SR", "tier": "GOLD"}, {"queueType": "RANKED_SOLO_5x5", "tier": "DIAMOND"}]
 
-    def match_ids(self, puuid, start_time=None, count=20, end_time=None):
+    def match_ids(self, puuid, start_time=None, count=20, end_time=None, start=0):
         pin = end_time is not None
         self.id_calls.append((puuid, pin, count))
         r = random.Random(puuid)
@@ -161,6 +161,42 @@ class FocusCrawlerTest(unittest.TestCase):
         self.assertEqual(c.dropped, 2)
         con.close()
 
+
+    def test_expand_reads_more_than_100_games(self):
+        c, con = self._crawler()
+        con.execute("INSERT INTO players(puuid, tier, focus_seen, focus_hits) VALUES ('otp', 'EMERALD', 10, 9)")
+        con.commit()
+        history = [f"EUW1_{i}" for i in range(250)]       # 250 ranked games in the window
+        calls = []
+
+        class Pages:
+            def match_ids(self, puuid, start_time=None, count=20, end_time=None, start=0):
+                calls.append(start)
+                return history[start:start + count]
+
+        c.client = Pages()
+        self.assertEqual(c.expand("otp", "EMERALD"), 250)
+        self.assertEqual(calls, [0, 100, 200])
+        # a re-check: the first page has nothing new, so older pages aren't requested again
+        calls.clear()
+        self.assertEqual(c.expand("otp", "EMERALD"), 0)
+        self.assertEqual(calls, [0])
+        con.close()
+
+    def test_best_players_are_rechecked_sooner(self):
+        c, con = self._crawler()
+        recent = dbm.now() - 3600
+        half_day_ago = dbm.now() - 13 * 3600
+        cols = "puuid, tier, focus_last, focus_seen, focus_hits, stage, last_crawled"
+        con.executemany(f"INSERT INTO players({cols}) VALUES (?,?,?,?,?,?,?)", [
+            ("main", "EMERALD", recent, 20, 15, 2, half_day_ago),    # 75%: re-check after 12 h
+            ("okay", "EMERALD", recent, 20, 5, 2, half_day_ago),     # 25%: wait 48 h
+        ])
+        con.commit()
+        self.assertEqual(c.next_expand()[0], "main")
+        con.execute("UPDATE players SET last_crawled = ? WHERE puuid = 'main'", (dbm.now(),))
+        self.assertIsNone(c.next_expand())
+        con.close()
 
     def test_best_pending_and_mid_players(self):
         c, con = self._crawler()

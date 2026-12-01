@@ -285,6 +285,9 @@ EXPLORE_RATE = 0.03           # expected share of random games with the champion
 PINPOINT_BEFORE_S = 90 * 60   # games that started up to 90 min before the last play time...
 PINPOINT_AFTER_S = 10 * 60    # ... or up to 10 min after
 PINPOINT_QUEUE_MAX = 30       # pinpoints only while the queue is short, so results come back fast
+EXPAND_PAGES = 3              # read up to 300 ranked games of a confirmed player (100 per page)
+FAST_REVISIT_S = 12 * 3600    # players with >= 50% games with the champion: re-check after 12 h
+FAST_REVISIT_RATE = 0.5
 SCREEN_VERSION = "3"          # bump to re-check players screened by an older rule
 
 
@@ -400,6 +403,7 @@ class FocusCrawler(Crawler):
         self.hits = 0
         self.dropped = 0
         self.explored = 0
+        self._rate_hist: list[tuple[float, int]] = []
 
     # -- hooks ---------------------------------------------------------------------------
     def _accept(self, match: dict, source: str | None) -> bool:
@@ -447,14 +451,16 @@ class FocusCrawler(Crawler):
         """A confirmed ranked player of the champion whose history should be (re)queued."""
         window = dbm.now() - self.settings.crawl_days * 86400
         cutoff = dbm.now() - self.settings.recrawl_hours * 3600
+        fast = dbm.now() - FAST_REVISIT_S
         for tier in weighted_tier_order(self.rng):
             row = self.con.execute(
                 "SELECT puuid, tier FROM players WHERE tier = ? AND focus_hits >= 1 AND focus_last >= ?"
                 " AND (focus_seen < ? OR focus_hits >= focus_seen * ?)"
-                " AND (stage < 2 OR last_crawled < ?)"
+                " AND (stage < 2 OR last_crawled < ?"
+                "      OR (last_crawled < ? AND focus_hits >= focus_seen * ?))"
                 " ORDER BY (stage < 2) DESC, CAST(focus_hits AS REAL) / MAX(focus_seen, 1) DESC,"
                 " focus_points DESC LIMIT 1",
-                (tier, window, MIN_SEEN_FOR_RATE, MIN_HIT_RATE, cutoff)).fetchone()
+                (tier, window, MIN_SEEN_FOR_RATE, MIN_HIT_RATE, cutoff, fast, FAST_REVISIT_RATE)).fetchone()
             if row:
                 return row
         return None
@@ -495,14 +501,24 @@ class FocusCrawler(Crawler):
         return self._queue(ids, tier, puuid)
 
     def expand(self, puuid: str, tier: str) -> int:
-        try:
-            ids = self.client.match_ids(puuid, start_time=dbm.now() - self.settings.crawl_days * 86400,
-                                        count=100)
-        except RiotHTTPError as err:
-            self.log(f"  match list skipped ({err})")
-            ids = []
+        """Queue a confirmed player's ranked games of the crawl window: 100 per page, up to
+        EXPAND_PAGES pages for very active players. Stops at a page with nothing new (on a
+        re-check, older pages were already read)."""
         self.con.execute("UPDATE players SET stage = 2, last_crawled = ? WHERE puuid = ?", (dbm.now(), puuid))
-        return self._queue(ids, tier, puuid)
+        start_time = dbm.now() - self.settings.crawl_days * 86400
+        total = 0
+        for page in range(EXPAND_PAGES):
+            try:
+                ids = self.client.match_ids(puuid, start_time=start_time, count=100, start=page * 100)
+            except RiotHTTPError as err:
+                self.log(f"  match list skipped ({err})")
+                break
+            new = self._queue(ids, tier, puuid)
+            total += new
+            if len(ids) < 100 or new == 0:
+                break
+        self.con.commit()
+        return total
 
     def best_pending(self):
         """Next queued match: from the player most likely to have the champion in his games.
@@ -605,9 +621,15 @@ class FocusCrawler(Crawler):
             "SELECT COUNT(DISTINCT match_id) FROM participants WHERE champ = ?", (self.focus,)).fetchone()[0]
         pending = self.con.execute("SELECT COUNT(*) FROM pending").fetchone()[0]
         rate = self.stored / max(1e-9, (time.time() - start) / 3600)
+        now = time.time()
+        self._rate_hist.append((now, self.stored))
+        self._rate_hist = [(t, n) for t, n in self._rate_hist if now - t <= 600]
+        t0, n0 = self._rate_hist[0]
+        recent = (self.stored - n0) / ((now - t0) / 3600) if now - t0 >= 120 else rate
         hit = f"{self.hits / self.matches_checked:.0%}" if self.matches_checked else "-"
         mids = self.con.execute("SELECT COUNT(*) FROM players WHERE mid_seen = 1 AND screened = 0").fetchone()[0]
-        return (f"[{time.strftime('%H:%M:%S')}] stored {self.stored} new ({total} total, ~{rate:.0f}/h)"
+        return (f"[{time.strftime('%H:%M:%S')}] stored {self.stored} new ({total} total)"
+                f" | last 10 min ~{recent:.0f}/h (since start ~{rate:.0f}/h)"
                 f" | hit rate {hit} | queued {pending} | players: {mains} play it, {confirmed} confirmed"
                 f" (checked {checked}, mids to check {mids})")
 
