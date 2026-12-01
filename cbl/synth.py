@@ -14,6 +14,11 @@ from .config import ROLES
 from .ddragon import DDragon
 
 ROLE_GOLD = {"TOP": 400, "JUNGLE": 370, "MIDDLE": 410, "BOTTOM": 420, "UTILITY": 260}
+# Planted effects work through the game, like real ones: an effect of +1 (log-odds) gives
+# the player this much extra gold per minute while it applies (items: after the purchase;
+# keystone and spells: lane phase, minutes 1-14; boots: after the purchase). The extra gold
+# raises the team's gold lead, which drives win probability and the final result.
+GOLD_PER_EFFECT_MIN = 300
 SPELLS = {"TOP": [12, 14], "JUNGLE": [11], "MIDDLE": [14, 12], "BOTTOM": [7, 21], "UTILITY": [14, 3]}
 STARTERS = {
     "TOP": [[1054, 2003], [1055, 2003]],
@@ -193,7 +198,9 @@ def make_game(rng: random.Random, dd: DDragon, pools: Pools, gid: int, effects: 
         if m > 0:
             for p in players:
                 income = ROLE_GOLD[p["role"]] + 18 * p["skill"] + rng.gauss(0, 70)
-                p["gold"] += max(150.0, income)
+                if effects.table:
+                    income += GOLD_PER_EFFECT_MIN * _effect_now(effects, p, players, m)
+                p["gold"] += max(100.0, income)
                 p["xp"] += max(200.0, 420 + 30 * p["skill"] + rng.gauss(0, 40))
             gold_team = {t: sum(p["gold"] for p in players if p["team"] == t) for t in (100, 200)}
             diff = (gold_team[100] - gold_team[200]) / 1000
@@ -270,19 +277,9 @@ def make_game(rng: random.Random, dd: DDragon, pools: Pools, gid: int, effects: 
             }
         frames.append({"timestamp": ts, "participantFrames": pframes, "events": []})
 
-    # winner: final gold lead + planted effects + noise
+    # winner: final gold lead (which includes the planted effects) + noise
     gold_team = {t: sum(p["gold"] for p in players if p["team"] == t) for t in (100, 200)}
     logit = 0.00022 * (gold_team[100] - gold_team[200]) + rng.gauss(0, 0.6)
-    for p in players:
-        sign = 1 if p["team"] == 100 else -1
-        enemies = [q["champ"] for q in players if q["team"] != p["team"]]
-        bought = p["build"][:p["next_item"]]
-        for e in enemies:
-            for it in bought:
-                logit += sign * effects.get("item", it, e)
-            logit += sign * effects.get("keystone", p["primary"][0], e)
-            logit += sign * effects.get("boots", p["boots"], e)
-            logit += sign * effects.get("spells", ",".join(map(str, sorted(p["spells"]))), e)
     p100 = 1 / (1 + math.exp(-logit))
     winner = 100 if rng.random() < p100 else 200
 
@@ -326,6 +323,25 @@ def make_game(rng: random.Random, dd: DDragon, pools: Pools, gid: int, effects: 
                  "participants": [{"participantId": i + 1, "puuid": u} for i, u in enumerate(puuids)]},
     }
     return match, timeline
+
+
+def _effect_now(effects: Effects, p: dict, players: list, minute: int) -> float:
+    """Sum of the planted effects that apply to player p during this minute."""
+    total = 0.0
+    spells = ",".join(map(str, sorted(p["spells"])))
+    held = p["build"][:p["next_item"]]
+    for q in players:
+        if q["team"] == p["team"]:
+            continue
+        e = q["champ"]
+        for it in held:
+            total += effects.get("item", it, e)
+        if minute <= 14:
+            total += effects.get("keystone", p["primary"][0], e)
+            total += effects.get("spells", spells, e)
+        if p["boots_done"] and p["boots"]:
+            total += effects.get("boots", p["boots"], e)
+    return total
 
 
 def random_effects(rng: random.Random, dd: DDragon, pools: Pools, n: int = 3000, sd: float = 0.5) -> Effects:

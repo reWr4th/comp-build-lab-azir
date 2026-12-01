@@ -100,7 +100,9 @@ python -m cbl serve
 ```
 
 `build` trains the win-probability model and writes the Azir stats (each role needs at least
-150 games; change it with `--min-games`). Run it again after collecting more games, then
+150 games; change it with `--min-games`). The build only starts to change with the enemy
+team at around **15,000 Azir games**; before that the app tells you it's showing the general
+Azir build (see DESIGN.md for why). Run it again after collecting more games, then
 refresh the page. You can keep the crawler running in another terminal while you do this.
 
 The app opens at http://localhost:8000 with Azir already selected and your usual role picked:

@@ -143,6 +143,8 @@ dialog.picker::backdrop { background: rgba(10, 9, 20, 0.7); }
 .plan-head .title { flex: 1 1 360px; }
 .plan-head h1 { font-size: 40px; }
 .plan-head .against { color: var(--muted); margin: 4px 0 0; }
+.match-note { margin: 10px 0 0; padding: 8px 12px; max-width: 75ch; border-left: 3px solid var(--ice);
+  background: color-mix(in srgb, var(--ice) 10%, transparent); border-radius: 0 var(--r-s) var(--r-s) 0; font-size: 14px; }
 .live-box { display: grid; gap: 4px; justify-items: end; }
 .switch { display: inline-flex; align-items: center; gap: 10px; padding: 8px 12px; border: 1px solid var(--rule); border-radius: 999px; user-select: none; }
 .switch input { accent-color: var(--mint); width: 18px; height: 18px; margin: 0; }

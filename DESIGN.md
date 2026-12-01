@@ -92,15 +92,19 @@ estimated win-probability gain, the sample size and the main reasons ("vs Zed (f
 ## 2. Statistics
 
 ### Outcome per decision
-| Decision | Outcome used |
-|---|---|
-| Runes, summoner spells, starter | win (0/1); chosen before the game, so no game-state bias |
-| First item, items 2–6, boots | **WPA residual** = win − WP(at the minute of purchase) |
+Each option gets a **general value** (how good it is in a typical game) and **matchup effects**
+(how much better or worse it does against particular enemies). They use different outcomes:
 
-The WPA residual measures how much better the buyer's team did than expected from the
-game state when the item was bought. This removes the "fed players buy expensive items"
-bias: a player who is ahead already has a high WP, so the item only gets credit for
-what happens on top of that.
+| Decision | General value | Matchup effects |
+|---|---|---|
+| Runes, summoner spells, starter | win (0/1) | win probability change over the lane phase (0:00-14:00) |
+| First item, items 2-6, boots | full-game WPA: win − WP(at the minute of purchase) | win probability change in the **12 minutes after the purchase** |
+
+The full-game WPA removes the "fed players buy expensive items" bias (a player who is ahead
+already has a high WP) and keeps the long-term value of scaling items. For matchups it is too
+noisy: one game result is shared by all ~5 items bought in that game. The 12-minute window
+gives each purchase its own, much less noisy, measurement; it is conservative (it only counts
+the first 12 minutes of an effect).
 
 ### Win-probability model (WP)
 Logistic regression, one model per 5-minute bucket (0–4, 5–9, …, 35+), trained on match
@@ -111,12 +115,16 @@ reports accuracy, log-loss and Brier score per bucket on a held-out 20%.
 ### Estimates (per champion + role)
 For every decision and option `o`:
 - **base(o)** = mean outcome with `o` − mean outcome of the decision.
-- **dev(o, e)** = matchup effect, as a *difference in differences*: how much `o`'s outcome
-  rises when enemy `e` is on the enemy team (vs. games without `e`), compared with how much
-  the average option's rises, scaled to the change from base(o).
-- **dev(o, e, state)** (items only) = the same when `e` is *behind / even / fed* at the
-  moment of purchase. "Fed" = the enemy has ≥ 12% more gold than their lane opponent
-  (≤ 11% less = behind).
+- **Type effects tdev(o, T)**: how the option's matchup outcome changes per enemy of type T,
+  compared with the average option. Types are Riot's classes (Assassin, Fighter, Mage,
+  Marksman, Support, Tank) plus AP damage; the most common class is the reference (classes add
+  up to ~5 per team, so one must be). Items also get "T:fed" / "T:behind" (extra effect per
+  fed / behind enemy of that type, at the moment of purchase). Types pool all champions of a
+  type, so they need far fewer games than single champions.
+- **dev(o, e)** = what's left for champion `e` after its types: a *difference in
+  differences* (option o's change when `e` is an enemy vs. without, compared with the average
+  option), for items also per state of `e` (behind / even / fed). "Fed" = the enemy has ≥ 12%
+  more gold than their lane opponent (≤ 11% less = behind).
 - **path(slot, o | first item)** for items 2–3: the build path depends on item 1.
 
 All estimates use **empirical-Bayes shrinkage with a spike-and-slab prior**: most matchup
@@ -126,9 +134,11 @@ are fitted to the data (maximum marginal likelihood), then each estimate becomes
 noisy ones are pulled to 0. Every estimate carries its sample size and a confidence label
 (high ≥ 1000 games, medium ≥ 300, low).
 
-Limitation: a game's result is shared by all the items bought in it, so a single item's
-matchup effect needs many games to stand out. The tests plant known effects in synthetic
-games and check that the pipeline finds them (and nothing else).
+How much data: in simulations with realistic type counters (about ±4% per enemy of a type),
+the build starts to change with the enemy comp at about **15,000 games** of your champion in
+your role; single-champion counters need much more. Below that, every matchup effect is
+"unproven" and the app says it is showing the general build. The tests plant known effects in
+synthetic games and check that the pipeline finds them.
 
 Filters: an option is only considered with **pick rate ≥ 0.5%** (of that champion-role's
 choices for that decision) **and ≥ 30 games**. Item slots: 1, 2, 3 and "4+" (4–6 pooled).
@@ -138,14 +148,16 @@ detected from the data: two common items that never appear in the same final bui
 
 ### Score
 ```
-score(o) = base(o) [or path(o | first item)] + Σ_enemies  weight(e) · dev(o, e, state(e))
+score(o) = base(o) [or path(o | first item)]
+         + Σ_enemies weight(e) · ( Σ_types of e tdev(o, type, state(e)) + dev(o, e, state(e)) )
 ```
 - Phase 1: weight = 2 for your laner, 1 for the others; state = all (no state split).
 - Phase 2: weight from tower position; state from the pill (or from live data).
 
 Which games feed which part: base(o) and path(o) use **all** games of your champion in your
-role (the general strength of an option); dev(o, e) uses only the games with enemy `e` on
-your enemy team, compared with the games without `e`. The app shows both numbers: the
+role (the general strength of an option); tdev uses all games, through the number of enemies
+of each type; dev(o, e) uses only the games with enemy `e` on your enemy team, compared with
+the games without `e`. The app shows both numbers: the
 games per enemy on each tower floor, and in the header how many games had at least one of
 the five enemies.
 

@@ -222,6 +222,44 @@ class LockTest(unittest.TestCase):
         con.close()
 
 
+class TypeMatchupTest(unittest.TestCase):
+    def test_type_effects_change_the_build(self):
+        """An item that is strong against every Tank: learned from all tanks together, so it
+        shows up with far fewer games than champion-by-champion effects, and it changes the
+        build against a tank-heavy team."""
+        dd = fake_ddragon()
+        pools = build_pools(dd, random.Random(6))
+        focus = pools.champs["MIDDLE"][0]
+        item = pools.items["MIDDLE"][3]
+        tanks = [k for k in dd.champions if "Tank" in dd.champ_types(k)]
+        others = [k for k in dd.champions if not dd.champ_types(k) or dd.champ_types(k) == ["Fighter"]]
+        from cbl.synth import Effects
+        effects = Effects({("item", item, t): 1.0 for t in tanks})
+        paths = Paths(Path(tempfile.mkdtemp(prefix="cbl-types-"))).ensure()
+        con = dbm.connect(paths.db)
+        fill_db(con, dd, 2500, seed=6, effects=effects, focus=Focus(focus, "MIDDLE", rate=1.0))
+        run(con, dd, paths, n_patches=1, min_games=100, log=lambda m: None, focus=focus)
+        from cbl.recommend import Recommender
+        rec = Recommender(paths.stats_dir, dd, paths.db)
+        st = rec.stats(focus, "MIDDLE")
+        self.assertGreater(st["items"]["tdev"][str(item)].get("Tank", 0), 0.01)
+
+        def score(enemies):
+            first = next(int(k) for k in st["items"]["groups"]["1"]["options"] if int(k) != item)
+            r = rec.recommend({"champ": focus, "role": "MIDDLE", "bought": [first],
+                               "enemies": [{"champ": c, "state": "even"} for c in enemies]})
+            s2 = r["build"]["slots"][1]
+            return next((o["score"] for o in [s2["pick"]] + s2["alts"] if o["id"] == item), None), r
+
+        vs_tanks, r_t = score([t for t in tanks if t != focus][:4])
+        vs_none, r_n = score([o for o in others if o != focus][:4])
+        self.assertIsNotNone(vs_tanks)
+        self.assertTrue(r_t["support"]["active"])
+        if vs_none is not None:
+            self.assertGreater(vs_tanks, vs_none + 0.02)
+        con.close()
+
+
 class FocusBuildTest(unittest.TestCase):
     def test_stats_only_for_focus_champion(self):
         dd = fake_ddragon()

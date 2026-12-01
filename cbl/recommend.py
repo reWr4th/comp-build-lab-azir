@@ -71,7 +71,8 @@ class Recommender:
 
     # -- scoring ---------------------------------------------------------------------
     def _score(self, opt_id, base: float, n: int, pick: float, dev: dict | None,
-               devs: dict | None, enemies: list[dict], name: str, extra: dict | None = None) -> dict:
+               devs: dict | None, enemies: list[dict], name: str, extra: dict | None = None,
+               tdev: dict | None = None) -> dict:
         total = base
         reasons = []
         for e in enemies:
@@ -83,6 +84,15 @@ class Recommender:
                 d = devs[key][state]
             elif dev:
                 d = dev.get(key, 0.0)
+            if tdev:
+                # what this enemy's types (assassin, tank, AP...) say, learned from all
+                # champions of those types; the champion's own effect (above) comes on top
+                for t in self.dd.champ_types(e["champ"]):
+                    d += tdev.get(t, 0.0)
+                    if state == 2:
+                        d += tdev.get(f"{t}:fed", 0.0)
+                    elif state == 0:
+                        d += tdev.get(f"{t}:behind", 0.0)
             c = w * d
             total += c
             if abs(c) >= 0.002:
@@ -102,7 +112,8 @@ class Recommender:
             return []
         scored = [self._score(o["id"], o["base"], o["n"], o["pick"],
                               o.get("dev") if use_dev else None, None,
-                              enemies if use_dev else [], namer(o["id"]))
+                              enemies if use_dev else [], namer(o["id"]),
+                              tdev=o.get("tdev") if use_dev else None)
                   for o in dec.get("options", [])]
         scored.sort(key=lambda s: -s["score"])
         return scored[:limit]
@@ -167,6 +178,9 @@ class Recommender:
         bought = [int(x) for x in req.get("bought", []) if x]
         boots_bought = int(req["boots_bought"]) if req.get("boots_bought") else None
         build = self._build(st, tower, pre, bought, boots_bought, phase1, role)
+        picks = [o for k in ("keystone", "spells", "starter", "first_item", "boots") for o in phase1.get(k, [])[:1]]
+        picks += [s["pick"] for s in build["slots"] if not s.get("bought")]
+        support["active"] = any(o.get("reasons") for o in picks)
         return {"ok": True, "champ": champ, "role": role, "games": st["games"],
                 "winrate": st["winrate"], "patches": st["patches"], "support": support,
                 "phase1": phase1, "build": build}
@@ -218,13 +232,14 @@ class Recommender:
         path = groups.get(g, {}).get("path", {}).get(str(first), {}) if first else {}
         dev = items.get("dev", {})
         devs = items.get("devs", {})
+        tdev = items.get("tdev", {})
         scored = []
         for k, o in options.items():
             iid = int(k)
             base = path.get(k, o["base"])
             scored.append(self._score(iid, base, o["n"], o["pick"], dev.get(k), devs.get(k),
                                       enemies, self.dd.item_name(iid),
-                                      {"path": k in path}))
+                                      {"path": k in path}, tdev=tdev.get(k)))
         scored.sort(key=lambda s: -s["score"])
         return scored[:1 + N_ALTS]
 

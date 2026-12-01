@@ -14,7 +14,7 @@ import numpy as np
 
 from . import db as dbm
 from .config import ROLES, Paths, patch_key
-from .ddragon import DDragon
+from .ddragon import CHAMP_TYPES, DDragon
 from .stats import decision, exclusive_pairs, path_effects
 from .winprob import WinProbModel, train
 
@@ -23,6 +23,19 @@ STATE_FED = 1.12           # enemy has >= 12% more gold than their lane opponent
 STATE_BEHIND = 0.89        # ... or <= 11% less
 STATE_MIN_S = 180          # before 3:00 everyone is "even"
 MAX_ITEMS = 6
+# Matchup effects are measured on the win probability change soon after the choice, not on
+# the final result: a game's result is very noisy and is shared by all the items bought in it.
+MATCHUP_HORIZON_S = 12 * 60   # items and boots: the 12 minutes after the purchase
+LANE_END_S = 14 * 60          # runes, spells, starter: the lane phase (0:00 to 14:00)
+
+DERIVED_COLUMNS = [
+    ("match_id", "TEXT"), ("pid", "INTEGER"), ("champ", "INTEGER"), ("role", "TEXT"),
+    ("patch", "TEXT"), ("win", "INTEGER"), ("enemies", "TEXT"), ("eroles", "TEXT"),
+    ("spells", "TEXT"), ("keystone", "INTEGER"), ("pstyle", "INTEGER"), ("sstyle", "INTEGER"),
+    ("perks", "TEXT"), ("shards", "TEXT"), ("starter", "TEXT"), ("boots", "INTEGER"),
+    ("boots_y", "REAL"), ("boots_yh", "REAL"), ("boots_after", "INTEGER"),
+    ("first_item", "INTEGER"), ("items", "TEXT"), ("lane_y", "REAL"),
+]
 ROLE_ORDER = {r: i for i, r in enumerate(ROLES)}
 STATS_VERSION = 1
 
@@ -82,6 +95,7 @@ def derive_match(dd: DDragon, model: WinProbModel, mrow, prows) -> list[tuple]:
     out = []
     for p in parts:
         team = p["team"]
+        win = int(p["win"])
         enemies = sorted(by_team[200 if team == 100 else 100],
                          key=lambda q: (ROLE_ORDER.get(q["role"], 9), q["pid"]))
         allies = by_team[team]
@@ -90,6 +104,13 @@ def derive_match(dd: DDragon, model: WinProbModel, mrow, prows) -> list[tuple]:
 
         def wp_team(i: int) -> float:
             return float(wp100[i] if team == 100 else 1.0 - wp100[i])
+
+        def soon(t: float, horizon: float) -> float:
+            """Win probability added in `horizon` seconds after time t (the final result if
+            the game ended before that)."""
+            if t + horizon >= ts[-1]:
+                return win - wp_team(fidx(t))
+            return wp_team(fidx(t + horizon)) - wp_team(fidx(t))
 
         def states(i: int) -> str:
             if ts[i] < STATE_MIN_S:
@@ -119,15 +140,17 @@ def derive_match(dd: DDragon, model: WinProbModel, mrow, prows) -> list[tuple]:
                 seen.add(c)
                 legend.append((c, t))
         legend = legend[:MAX_ITEMS]
-        win = int(p["win"])
         items_txt = ";".join(
-            f"{c}:{slot}:{win - wp_team(fidx(t)):.4f}:{states(fidx(t))}"
+            f"{c}:{slot}:{win - wp_team(fidx(t)):.4f}:{soon(t, MATCHUP_HORIZON_S):.4f}:{states(fidx(t))}"
             for slot, (c, t) in enumerate(legend, start=1))
         if boots:
             boots_y = win - wp_team(fidx(boots_t))
+            boots_yh = soon(boots_t, MATCHUP_HORIZON_S)
             boots_after = sum(1 for _, t in legend if t < boots_t)
         else:
             boots, boots_y, boots_after = 0, win - wp_team(0), -1
+            boots_yh = soon(600, MATCHUP_HORIZON_S)
+        lane_y = soon(0, LANE_END_S)
         starter_txt = ",".join(str(i) for i in sorted(starter.elements()))
         perks = p["perks"] or ""
         keystone = int(perks.split(",")[0]) if perks else 0
@@ -135,13 +158,18 @@ def derive_match(dd: DDragon, model: WinProbModel, mrow, prows) -> list[tuple]:
                     ",".join(str(e["champ"]) for e in enemies),
                     ",".join(e["role"] for e in enemies),
                     p["spells"], keystone, p["pstyle"], p["sstyle"], perks, p["shards"],
-                    starter_txt, int(boots), round(boots_y, 4), int(boots_after),
-                    int(legend[0][0]) if legend else 0, items_txt))
+                    starter_txt, int(boots), round(boots_y, 4), round(boots_yh, 4), int(boots_after),
+                    int(legend[0][0]) if legend else 0, items_txt, round(lane_y, 4)))
     return out
 
 
 def derive(con, dd: DDragon, model: WinProbModel, patches, log=print, batch: int = 400) -> int:
-    con.execute("DELETE FROM derived")
+    # Rebuilt from scratch every time (its columns can change between versions).
+    con.execute("DROP TABLE IF EXISTS derived")
+    cols = ", ".join(f"{n} {t}" for n, t in DERIVED_COLUMNS)
+    con.execute(f"CREATE TABLE derived ({cols}, PRIMARY KEY (match_id, pid))")
+    con.execute("CREATE INDEX IF NOT EXISTS derived_champ ON derived(champ, role)")
+    con.commit()
     ids = [r[0] for r in con.execute(
         f"SELECT match_id FROM matches WHERE patch IN {_in(patches)}", patches)]
     log(f"Deriving decision records for {len(ids)} matches...")
@@ -167,7 +195,7 @@ def derive(con, dd: DDragon, model: WinProbModel, patches, log=print, batch: int
                 rows.extend(derive_match(dd, model, mrow, prows))
             except Exception as err:  # one broken match must not stop the build
                 log(f"  skipped {mrow[0]}: {err}")
-        con.executemany(f"INSERT OR REPLACE INTO derived VALUES ({','.join('?' * 20)})", rows)
+        con.executemany(f"INSERT OR REPLACE INTO derived VALUES ({','.join('?' * len(DERIVED_COLUMNS))})", rows)
         con.commit()
         total += len(rows)
         if (start // batch) % 25 == 0 and start:
@@ -184,14 +212,39 @@ def _enemy_matrix(rows, col: int) -> np.ndarray:
     return E
 
 
+def type_matrix(dd: DDragon, E: np.ndarray, S: np.ndarray | None = None):
+    """Counts of enemy types per record: 'Assassin' = number of enemy assassins; with states
+    also 'Assassin:fed' / 'Assassin:behind' = how many of them were fed / behind."""
+    keys = [int(k) for k in np.unique(E) if k >= 0]
+    lut = np.zeros((max(keys, default=0) + 2, len(CHAMP_TYPES)))
+    for k in keys:
+        for t in dd.champ_types(k):
+            lut[k, CHAMP_TYPES.index(t)] = 1.0
+    Ec = np.where(E >= 0, E, len(lut) - 1)   # unknown -> last row (all zeros)
+    per = lut[Ec]                            # (n, 5, types)
+    base = per.sum(axis=1)
+    # Every team has 5 champions, so the class counts add up to about the same number in
+    # every game and can't all be told apart. The most common class is the reference
+    # (effect 0); the other classes' effects are measured relative to it. "AP" is separate.
+    classes = [i for i, t in enumerate(CHAMP_TYPES) if t != "AP"]
+    ref = max(classes, key=lambda i: base[:, i].mean()) if len(base) else classes[0]
+    keep = [i for i in range(len(CHAMP_TYPES)) if i != ref]
+    T = base[:, keep]
+    names = [CHAMP_TYPES[i] for i in keep]
+    if S is not None:
+        fed = (per * (S == 2)[:, :, None]).sum(axis=1)
+        behind = (per * (S == 0)[:, :, None]).sum(axis=1)
+        T = np.hstack([T, fed, behind])
+        names += [f"{t}:fed" for t in CHAMP_TYPES] + [f"{t}:behind" for t in CHAMP_TYPES]
+    return T, names
+
+
 def aggregate_one(rows, dd: DDragon) -> dict:
     """rows: derived rows of one champion-role (columns as in the derived table)."""
-    C = {name: i for i, name in enumerate(
-        ("match_id", "pid", "champ", "role", "patch", "win", "enemies", "eroles", "spells",
-         "keystone", "pstyle", "sstyle", "perks", "shards", "starter", "boots", "boots_y",
-         "boots_after", "first_item", "items"))}
+    C = {name: i for i, (name, _) in enumerate(DERIVED_COLUMNS)}
     n = len(rows)
     win = np.array([r[C["win"]] for r in rows], dtype=np.float64)
+    lane = np.array([r[C["lane_y"]] for r in rows], dtype=np.float64)
     E = _enemy_matrix(rows, C["enemies"])
     perks = [[int(x) for x in (r[C["perks"]] or "0,0,0,0,0,0").split(",")] + [0] * 6 for r in rows]
     shards = [[int(x) for x in (r[C["shards"]] or "0,0,0").split(",")] + [0] * 3 for r in rows]
@@ -205,14 +258,16 @@ def aggregate_one(rows, dd: DDragon) -> dict:
     out["enemy_games"] = {str(c): k for c, k in eg.items()}
 
     # Runes: keystone -> (secondary tree, primary rows, secondary pair); shards.
+    T, tnames = type_matrix(dd, E)
     keys = [p[0] for p in perks]
-    ks = decision(keys, win, E)
+    ks = decision(keys, win, E, y_dev=lane, T=T, T_names=tnames)
     out["keystone"] = ks
     per_keystone = {}
     for opt in ks["options"][:4]:
         K = opt["id"]
         idx = [i for i, k in enumerate(keys) if k == K]
-        sub = {"sstyle": decision([rows[i][C["sstyle"]] for i in idx], win[idx], E[idx]),
+        sub = {"sstyle": decision([rows[i][C["sstyle"]] for i in idx], win[idx], E[idx], y_dev=lane[idx],
+                                  T=T[idx], T_names=tnames),
                "rows": [decision([perks[i][r] for i in idx], win[idx], interactions=False)
                         for r in (1, 2, 3)],
                "secondary": {}}
@@ -224,16 +279,19 @@ def aggregate_one(rows, dd: DDragon) -> dict:
     out["runes"] = per_keystone
     out["shards"] = [decision([s[r] for s in shards], win, interactions=False) for r in range(3)]
 
-    out["spells"] = decision([r[C["spells"]] for r in rows], win, E)
-    out["starter"] = decision([r[C["starter"]] or "none" for r in rows], win, E)
+    out["spells"] = decision([r[C["spells"]] for r in rows], win, E, y_dev=lane, T=T, T_names=tnames)
+    out["starter"] = decision([r[C["starter"]] or "none" for r in rows], win, E, y_dev=lane,
+                              T=T, T_names=tnames)
 
     boots_y = np.array([r[C["boots_y"]] for r in rows], dtype=np.float64)
-    out["boots"] = decision([int(r[C["boots"]]) for r in rows], boots_y, E)
+    boots_yh = np.array([r[C["boots_yh"]] for r in rows], dtype=np.float64)
+    out["boots"] = decision([int(r[C["boots"]]) for r in rows], boots_y, E, y_dev=boots_yh,
+                            T=T, T_names=tnames)
     after = Counter(int(r[C["boots_after"]]) for r in rows if int(r[C["boots"]]) > 0)
     out["boots_after"] = {str(k): v for k, v in sorted(after.items())}
 
     # Items: purchase records.
-    rec_item, rec_slot, rec_y, rec_first, rec_states, rec_e = [], [], [], [], [], []
+    rec_item, rec_slot, rec_y, rec_yh, rec_first, rec_states, rec_e = [], [], [], [], [], [], []
     builds = []
     for i, r in enumerate(rows):
         txt = r[C["items"]]
@@ -242,11 +300,12 @@ def aggregate_one(rows, dd: DDragon) -> dict:
             continue
         build = []
         for part in txt.split(";"):
-            it, slot, y, st = part.split(":")
+            it, slot, y, yh, st = part.split(":")
             st = (st + "11111")[:5]
             rec_item.append(int(it))
             rec_slot.append(int(slot))
             rec_y.append(float(y))
+            rec_yh.append(float(yh))
             rec_first.append(int(r[C["first_item"]]))
             rec_states.append([int(ch) for ch in st])
             rec_e.append(E[i])
@@ -255,6 +314,7 @@ def aggregate_one(rows, dd: DDragon) -> dict:
     rec_item = np.array(rec_item, dtype=np.int64)
     rec_slot = np.array(rec_slot, dtype=np.int64)
     rec_y = np.array(rec_y, dtype=np.float64)
+    rec_yh = np.array(rec_yh, dtype=np.float64)
     rec_first = np.array(rec_first, dtype=np.int64)
     rec_states = np.array(rec_states, dtype=np.int64).reshape(-1, 5)
     rec_e = np.array(rec_e, dtype=np.int64).reshape(-1, 5)
@@ -271,10 +331,12 @@ def aggregate_one(rows, dd: DDragon) -> dict:
         if g in (2, 3) and gb:
             entry["path"] = path_effects(rec_first[m], rec_item[m], rec_y[m], gb)
         groups[str(g)] = entry
-    inter = decision(rec_item.tolist(), rec_y, rec_e, rec_states)
+    Ti, inames = type_matrix(dd, rec_e, rec_states)
+    inter = decision(rec_item.tolist(), rec_y, rec_e, rec_states, y_dev=rec_yh, T=Ti, T_names=inames)
     candidates = sorted({int(k) for g in groups.values() for k in g["options"]})
     out["items"] = {
         "groups": groups,
+        "tdev": {str(o["id"]): o.get("tdev", {}) for o in inter["options"]},
         "dev": {str(o["id"]): o.get("dev", {}) for o in inter["options"]},
         "devs": {str(o["id"]): o.get("devs", {}) for o in inter["options"]},
         "exclusive": exclusive_pairs(builds, candidates),

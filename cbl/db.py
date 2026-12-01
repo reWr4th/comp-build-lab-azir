@@ -94,30 +94,7 @@ CREATE TABLE IF NOT EXISTS participants (
 );
 CREATE INDEX IF NOT EXISTS participants_champ ON participants(champ, role);
 
-CREATE TABLE IF NOT EXISTS derived (
-    match_id TEXT,
-    pid INTEGER,
-    champ INTEGER,
-    role TEXT,
-    patch TEXT,
-    win INTEGER,
-    enemies TEXT,
-    eroles TEXT,
-    spells TEXT,
-    keystone INTEGER,
-    pstyle INTEGER,
-    sstyle INTEGER,
-    perks TEXT,
-    shards TEXT,
-    starter TEXT,
-    boots INTEGER,
-    boots_y REAL,
-    boots_after INTEGER,
-    first_item INTEGER,
-    items TEXT,
-    PRIMARY KEY (match_id, pid)
-);
-CREATE INDEX IF NOT EXISTS derived_champ ON derived(champ, role);
+-- The "derived" table is created by the build step (cbl/build.py).
 """
 
 

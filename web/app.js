@@ -293,6 +293,15 @@ function renderHead() {
       ` ${(S.rec.winrate * 100).toFixed(1)}% win rate.`;
   }
   $("#planSub").textContent = sub;
+  const note = $("#matchNote");
+  if (S.rec && S.rec.ok && S.rec.support && !S.rec.support.active) {
+    note.hidden = false;
+    note.textContent = `Not enough games yet to tell which choices work better against these enemies, so this is ` +
+      `the general ${champName(S.me.champ)} build. It starts to change with the enemy team at around ` +
+      `15,000 ${champName(S.me.champ)} games (you have ${S.rec.games.toLocaleString()}).`;
+  } else {
+    note.hidden = true;
+  }
 }
 
 let recTimer = null;

@@ -95,9 +95,57 @@ def _r(x, nd=5):
     return float(round(float(x), nd))
 
 
+def type_effects(inv, cnt, cand, yd, T, ridge: float = 1.0):
+    """Per option, the slope of the outcome on each enemy-type count (how much it changes per
+    extra enemy of that type), minus the average option's slope; shrunk like everything else.
+    Returns (K x F effects, ok mask)."""
+    K = len(cnt)
+    F = T.shape[1]
+    betas = np.full((K, F), np.nan)
+    bvar = np.full((K, F), np.nan)
+    for k in range(K):
+        if not cand[k]:
+            continue
+        m = inv == k
+        n = int(m.sum())
+        if n < F + 10:
+            continue
+        X = np.column_stack([np.ones(n), T[m]])
+        reg = np.eye(F + 1) * ridge
+        reg[0, 0] = 1e-9
+        try:
+            inv_xtx = np.linalg.inv(X.T @ X + reg)
+        except np.linalg.LinAlgError:
+            continue
+        b = inv_xtx @ (X.T @ yd[m])
+        resid = yd[m] - X @ b
+        s2 = float(resid @ resid) / max(n - F - 1, 1)
+        betas[k] = b[1:]
+        bvar[k] = s2 * np.diag(inv_xtx)[1:]
+    # Features with almost no variation (e.g. never fed yet) can't be estimated.
+    spread = T.std(axis=0)
+    ok = np.isfinite(betas) & (spread > 0.05)[None, :]
+    w = np.where(ok, cnt[:, None], 0.0)
+    bbar = (np.where(ok, betas, 0.0) * w).sum(0) / np.maximum(w.sum(0), 1)
+    raw = np.where(ok, betas - bbar[None, :], np.nan)
+    eff, _ = eb_shrink(raw, np.where(ok, bvar, np.nan), ok)
+    eff[~ok] = 0.0
+    return eff, ok
+
+
 def decision(keys, y, E=None, S=None, min_pick=MIN_PICK, min_n=MIN_N,
-             interactions=True) -> dict:
-    """Stats for one decision. Returns {"n", "mean", "options": [...]}, options sorted by pick."""
+             interactions=True, y_dev=None, T=None, T_names=None) -> dict:
+    """Stats for one decision. Returns {"n", "mean", "options": [...]}, options sorted by pick.
+
+    y      outcome for the option's general value (base), e.g. the full-game WPA.
+    y_dev  outcome for the matchup effects (dev/devs), e.g. the win probability change in the
+           minutes after the purchase: less noisy and credited to this item alone. Same as y if
+           not given.
+    T      optional (n x F) counts of enemy types per record (e.g. number of enemy assassins,
+           number of fed enemy assassins); T_names their names. Type effects ("tdev") are
+           learned first, pooled over all champions of a type; the champion effects (dev/devs)
+           are then learned from what types don't explain.
+    """
     y = np.asarray(y, dtype=np.float64)
     n = len(keys)
     if n == 0:
@@ -120,8 +168,16 @@ def decision(keys, y, E=None, S=None, min_pick=MIN_PICK, min_n=MIN_N,
     base, tau2_base = eb_shrink(raw, vy / cnt, cand)
 
     dev = devs = No = Nos = None
+    tdev = None
     champs: list[int] = []
     if interactions and E is not None and cand.any():
+        yd = y if y_dev is None else np.asarray(y_dev, dtype=np.float64)
+        if T is not None and T_names:
+            T = np.asarray(T, dtype=np.float64)
+            tdev, _ = type_effects(inv, cnt, cand, yd, T)
+            yd = yd - (T * tdev[inv]).sum(axis=1)   # what types don't explain
+        sums_d = np.bincount(inv, weights=yd, minlength=K)
+        vy_d = max(float(yd.var()), 1e-5)
         E = np.asarray(E, dtype=np.int64)
         champs = sorted(set(int(c) for c in np.unique(E) if c >= 0))
         C = len(champs)
@@ -131,7 +187,7 @@ def decision(keys, y, E=None, S=None, min_pick=MIN_PICK, min_n=MIN_N,
         Ei = np.where(E >= 0, lut[np.clip(E, 0, len(lut) - 1)], -1)
         slots = E.shape[1]
         rep_o = np.repeat(inv, slots)
-        rep_y = np.repeat(y, slots)
+        rep_y = np.repeat(yd, slots)
         ef = Ei.ravel()
         m = ef >= 0
         Sy = np.zeros((K, C))
@@ -143,13 +199,13 @@ def decision(keys, y, E=None, S=None, min_pick=MIN_PICK, min_n=MIN_N,
         with np.errstate(divide="ignore", invalid="ignore"):
             # Difference in differences: how much more option o's outcome rises when e is
             # an enemy, compared with the average option.
-            d_oe = Sy / No - (sums[:, None] - Sy) / (no - No)
+            d_oe = Sy / No - (sums_d[:, None] - Sy) / (no - No)
             ok = np.isfinite(d_oe) & (No > 0) & (no - No > 0)
             w = np.where(ok, No, 0.0)
             d_bar = (np.where(ok, d_oe, 0.0) * w).sum(0) / np.maximum(w.sum(0), 1)
             # Scale by (1 - p): the change from base(o) when e is present.
             raw_oe = np.where(ok, (d_oe - d_bar[None, :]) * (1 - p_oe), np.nan)
-            var_oe = vy * (1 / No + 1 / (no - No)) * (1 - p_oe) ** 2
+            var_oe = vy_d * (1 / No + 1 / (no - No)) * (1 - p_oe) ** 2
         dev, _ = eb_shrink(raw_oe, var_oe, ok & (No >= 20) & cand[:, None])
         dev[~ok] = 0.0
 
@@ -160,14 +216,14 @@ def decision(keys, y, E=None, S=None, min_pick=MIN_PICK, min_n=MIN_N,
             np.add.at(Sys, (rep_o[m], ef[m], sf[m]), rep_y[m])
             np.add.at(Nos, (rep_o[m], ef[m], sf[m]), 1.0)
             with np.errstate(divide="ignore", invalid="ignore"):
-                without = ((sums[:, None] - Sy) / (no - No))[:, :, None]
+                without = ((sums_d[:, None] - Sy) / (no - No))[:, :, None]
                 d_s = Sys / Nos - without
                 ok_s = np.isfinite(d_s) & (Nos > 0) & ok[:, :, None]
                 ws = np.where(ok_s, Nos, 0.0)
                 d_bar_s = (np.where(ok_s, d_s, 0.0) * ws).sum(0) / np.maximum(ws.sum(0), 1)
                 raw_s = (d_s - d_bar_s[None, :, :]) * (1 - p_oe)[:, :, None]
                 diff = np.where(ok_s, raw_s - np.nan_to_num(raw_oe)[:, :, None], np.nan)
-                var_s = vy * (1 / Nos + 1 / np.maximum(No, 1)[:, :, None]) * ((1 - p_oe) ** 2)[:, :, None]
+                var_s = vy_d * (1 / Nos + 1 / np.maximum(No, 1)[:, :, None]) * ((1 - p_oe) ** 2)[:, :, None]
             delta, _ = eb_shrink(diff, var_s, ok_s & (Nos >= 20) & cand[:, None, None])
             delta[~ok_s] = 0.0
             devs = dev[:, :, None] + delta
@@ -179,6 +235,8 @@ def decision(keys, y, E=None, S=None, min_pick=MIN_PICK, min_n=MIN_N,
             continue
         opt = {"id": uniq[k], "n": int(cnt[k]), "pick": _r(cnt[k] / n, 4),
                "base": _r(base[k]), "raw": _r(raw[k])}
+        if tdev is not None:
+            opt["tdev"] = {name: _r(tdev[k, f]) for f, name in enumerate(T_names) if abs(tdev[k, f]) >= 1e-4}
         if dev is not None:
             opt["dev"] = {str(champs[c]): _r(dev[k, c]) for c in range(len(champs))
                           if No[k, c] >= DEV_MIN_N and abs(dev[k, c]) >= 1e-4}

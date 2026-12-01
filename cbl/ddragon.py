@@ -20,6 +20,7 @@ SHARDS = {
     5013: "Tenacity and Slow Resist",
 }
 BASIC_BOOTS = 1001
+CHAMP_TYPES = ["Assassin", "Fighter", "Mage", "Marksman", "Support", "Tank", "AP"]
 LEGENDARY_MIN_GOLD = 1000
 
 
@@ -83,8 +84,10 @@ class DDragon:
         self.champ_key_by_name: dict[str, int] = {}
         for cid, c in champ_json["data"].items():
             key = int(c["key"])
+            info = c.get("info") or {}
             self.champions[key] = {"key": key, "id": c["id"], "name": c["name"],
-                                   "image": c["image"]["full"], "tags": c.get("tags", [])}
+                                   "image": c["image"]["full"], "tags": c.get("tags", []),
+                                   "ap": bool(info) and info.get("magic", 0) > info.get("attack", 0)}
             self.champ_key_by_id[c["id"].lower()] = key
             self.champ_key_by_name[c["name"].lower()] = key
 
@@ -211,6 +214,14 @@ class DDragon:
         return sorted({v["boots"] for v in self.items.values() if v["boots"]})
 
     # -- champions ----------------------------------------------------------------------
+    def champ_types(self, key: int) -> list[str]:
+        """Riot's class tags (Assassin, Fighter, Mage, Marksman, Support, Tank) plus "AP" for
+        champions that deal mostly magic damage. Used to learn matchups by enemy type."""
+        c = self.champions.get(int(key))
+        if not c:
+            return []
+        return [t for t in c["tags"] if t in CHAMP_TYPES] + (["AP"] if c.get("ap") else [])
+
     def champ_name(self, key: int) -> str:
         c = self.champions.get(key)
         return c["name"] if c else f"Champion {key}"
