@@ -224,38 +224,6 @@ class FocusCrawlerTest(unittest.TestCase):
         con.close()
 
 
-class SimpleFocusCrawlerTest(unittest.TestCase):
-    def test_basic_mode(self):
-        """Random Plat+ players' recent games; only games with the champion are kept; no
-        mastery checks or player hunting."""
-        from cbl.crawler import SimpleFocusCrawler
-        dd = fake_ddragon()
-        rng = random.Random(9)
-        pools = build_pools(dd, rng)
-        focus = pools.champs["MIDDLE"][0]
-        games = [make_game(rng, dd, pools, gid, focus=Focus(focus, "MIDDLE", rate=0.3),
-                           created_ms=NOW_MS - 7200_000) for gid in range(1, 61)]
-        fake = FakeRiot(games, focus)
-        fake.top_masteries = lambda *a, **k: self.fail("no mastery checks in basic mode")
-        fake.league_by_puuid = lambda *a, **k: self.fail("no rank checks in basic mode")
-        paths = Paths(Path(tempfile.mkdtemp(prefix="cbl-simple-"))).ensure()
-        con = dbm.connect(paths.db)
-        c = SimpleFocusCrawler(fake, con, Settings(focus_champ=focus, ladder_pages=2), log=lambda m: None)
-        c.run()
-        stored = [m for (m,) in con.execute("SELECT match_id FROM matches")]
-        self.assertGreater(len(stored), 3)
-        for mid in stored:
-            champs = {ch for (ch,) in con.execute("SELECT champ FROM participants WHERE match_id=?", (mid,))}
-            self.assertIn(focus, champs)
-        self.assertEqual(fake.calls["timeline"], len(stored))
-        self.assertGreater(con.execute("SELECT COUNT(*) FROM skipped WHERE reason='no focus champion'").fetchone()[0], 0)
-        # match lists only of ladder (Plat+) players, 20 recent games each
-        self.assertTrue(all(count == 20 and not pin for _, pin, count in fake.id_calls))
-        self.assertTrue(all(not p.startswith("synthetic") for p, _, _ in fake.id_calls))
-        self.assertIn("with the champion", c.status_line(time.time() - 60))
-        con.close()
-
-
 class LockTest(unittest.TestCase):
     def test_no_write_lock_while_downloading(self):
         """The crawler must not hold the database's write lock during a download (which can

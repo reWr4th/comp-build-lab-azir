@@ -28,7 +28,7 @@ def _ddragon(paths: Paths):
 
 
 def cmd_crawl(args, settings: Settings) -> None:
-    from .crawler import Crawler, FocusCrawler, SimpleFocusCrawler
+    from .crawler import Crawler, FocusCrawler
     from .riot import RiotClient, RiotKeyError
     paths = Paths.for_mode(False).ensure()
     try:
@@ -37,11 +37,9 @@ def cmd_crawl(args, settings: Settings) -> None:
     except RiotKeyError as err:
         sys.exit(str(err))
     con = dbm.connect(paths.db)
-    if settings.focus_champ and settings.crawl_mode == "smart":
+    if settings.focus_champ:
         FocusCrawler(client, con, settings, screener_client=screener_client, db_path=paths.db).run(
             hours=args.hours, max_matches=args.max_matches)
-    elif settings.focus_champ:
-        SimpleFocusCrawler(client, con, settings).run(hours=args.hours, max_matches=args.max_matches)
     else:
         Crawler(client, con, settings).run(hours=args.hours, max_matches=args.max_matches)
 
