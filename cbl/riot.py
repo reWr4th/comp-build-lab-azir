@@ -189,9 +189,11 @@ class RiotClient:
                     return None
                 if status in (401, 403):
                     raise RiotKeyError(
-                        f"Riot API refused the key (HTTP {status}). Development keys expire "
-                        "every 24 hours: regenerate it on developer.riotgames.com and update "
-                        "RIOT_API_KEY in .env, then run the command again.") from None
+                        f"Riot API refused the key (HTTP {status}). The development key on the "
+                        "developer.riotgames.com dashboard stops working 24 hours after you create "
+                        "it: regenerate it, update RIOT_API_KEY in .env and run the command again. "
+                        "(A personal key from an approved app doesn't expire: check that .env "
+                        "has exactly that key.)") from None
                 if status == 429 and attempt <= RATE_LIMIT_TRIES:
                     retry = float(headers.get("Retry-After") or 5)
                     kind = headers.get("X-Rate-Limit-Type", "unknown")

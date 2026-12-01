@@ -126,21 +126,40 @@ What share of *all* Azir games you have can't be measured this way: the crawler 
 it already has, so the games it downloads contain fewer Azir games than average. Only random
 games would show the true share, and those cost match requests.
 
-A **development key expires every 24 hours**: when the crawler stops with a key error,
-regenerate the key on developer.riotgames.com, paste it into `.env`, and start again.
+**API keys:** the *development key* on the developer.riotgames.com dashboard stops working
+24 hours after you create it: when the crawler stops with a key error, regenerate it, paste it
+into `.env`, and start again. A *personal key* (on the page of your approved app) doesn't
+expire, so with it there is nothing to renew.
 
 ### Leaving it running overnight
 
+The crawler handles the usual night-time problems by itself:
+
 - A download that arrives cut off or garbled is downloaded again (up to 5 times); if it
   still fails, only that game is skipped.
-- If the internet drops (Wi-Fi, router restart), the crawler waits and carries on when it
+- If the internet drops (Wi-Fi, router restart), it waits and carries on when the connection
   is back. Riot server errors are retried for about 6 minutes.
-- Anything unexpected is written to `data/crawler_errors.log` and the crawler carries on
-  (look there if you see `unexpected error` lines).
-- On Windows it keeps the PC from going to sleep while it runs (the screen can still turn
-  off; closing a laptop's lid still puts it to sleep). `KEEP_AWAKE=0` in `.env` turns this off.
-- The one thing that still stops it is the API key. When it starts, the crawler says how
-  long ago the key was first used; if it's more than ~14 hours, create a new key first.
+- Anything unexpected is written to `data/crawler_errors.log` and the crawl carries on.
+- On Windows it tells the PC not to fall asleep while it runs (like a video player does
+  during a film). The screen still turns off after its usual time, which is fine: the
+  crawler keeps going. When the crawler stops, sleep works as before. `KEEP_AWAKE=0` in
+  `.env` turns this off.
+
+What it can't prevent is something switching the PC off. Before you go to bed:
+
+1. **Key:** a personal key needs nothing. With the dashboard's development key, create a new
+   one and put it in `.env` (the crawler also warns you when the key might run out tonight).
+2. **Laptop:** plug the charger in, and leave the lid open (or set *Control Panel > Power
+   Options > Choose what closing the lid does* to *Do nothing* when plugged in).
+3. **Windows Update:** if an update is waiting to restart the PC, Windows may do it at
+   night. Install it and restart before you start, or use *Settings > Windows Update >
+   Pause updates*.
+4. Start `python -m cbl crawl` and check that it says `Keeping this PC from going to sleep`.
+5. Leave the window open: minimizing it is fine, closing it stops the crawler. Don't choose
+   *Sleep* or *Shut down*; you can turn the monitor off.
+
+In the morning, if the status lines are still coming, it ran all night. Stop it with
+**Ctrl+C**. If you see `unexpected error` lines, the details are in `data/crawler_errors.log`.
 
 ## Build the stats and open the app
 

@@ -77,32 +77,39 @@ def keep_awake(on: bool) -> bool:
         import ctypes
         es_continuous, es_system_required = 0x80000000, 0x00000001
         flags = es_continuous | (es_system_required if on else 0)
-        return bool(ctypes.windll.kernel32.SetThreadExecutionState(flags))
+        ctypes.windll.kernel32.SetThreadExecutionState(flags)
+        return True     # (its return value is the previous state, which can be 0)
     except Exception:
         return False
 
 
+def mark_key_working(con: sqlite3.Connection) -> None:
+    """The crawler is getting answers with the current key (called with the status line)."""
+    dbm.set_meta(con, "key_last_ok", dbm.now())
+
+
 def key_age_note(con: sqlite3.Connection, api_key: str) -> str | None:
-    """Development keys stop working 24 h after they are created. Remember when this key was
-    first used here (only a fingerprint of it is stored) and say how long it can have left."""
+    """A development key (the one on the developer portal's dashboard) stops working 24 h
+    after it is created; a personal or production key (from an approved app) doesn't. Riot
+    doesn't say which kind a key is, so: remember when this key was first used here (only a
+    fingerprint of it is stored) and, if it could be a development key close to its end,
+    say so before a long run. A key seen working for more than a day is not a development
+    key, and gets no more notes."""
     fingerprint = hashlib.sha256(api_key.encode("utf-8")).hexdigest()[:12]
     if dbm.get_meta(con, "key_fingerprint") != fingerprint:
         dbm.set_meta(con, "key_fingerprint", fingerprint)
         dbm.set_meta(con, "key_first_used", dbm.now())
         con.commit()
         return None
-    hours = (dbm.now() - int(dbm.get_meta(con, "key_first_used", "0") or 0)) / 3600
-    if hours < 1:
-        return None
-    if hours >= 24:
-        return (f"Note: this API key was first used here {hours:.0f} h ago. Development keys stop working "
-                "24 h after you create them, so it has probably expired: create a new one on "
-                "developer.riotgames.com and put it in .env.")
-    note = (f"Note: this API key was first used here {hours:.0f} h ago. Development keys stop working "
-            f"24 h after you create them, so it has at most ~{24 - hours:.0f} h left.")
-    if hours > 14:
-        note += " For a long run (overnight), create a new key on developer.riotgames.com first."
-    return note
+    first = int(dbm.get_meta(con, "key_first_used", "0") or 0)
+    if int(dbm.get_meta(con, "key_last_ok", "0") or 0) > first + 25 * 3600:
+        return None     # it outlived a development key: personal or production key
+    hours = (dbm.now() - first) / 3600
+    if not 14 <= hours < 24:
+        return None     # plenty of time left, or past 24 h (if it expired, Riot will say so)
+    return (f"Note: this API key was first used here {hours:.0f} h ago. If it is the development key "
+            f"from the dashboard, it stops working within ~{24 - hours:.0f} h: for a long run (overnight), "
+            "create a new one first. A personal key from an approved app doesn't expire.")
 
 
 class Crawler:
@@ -333,6 +340,8 @@ class Crawler:
                     continue
                 if time.time() - last_log > 30:
                     last_log = time.time()
+                    mark_key_working(self.con)
+                    self.con.commit()
                     c = dbm.counts(self.con)
                     rate = self.stored / max(1e-9, (time.time() - start) / 3600)
                     self.log(f"[{time.strftime('%H:%M:%S')}] stored {self.stored} new "
@@ -817,6 +826,8 @@ class FocusCrawler(Crawler):
                 if time.time() - last_log > 30:
                     last_log = time.time()
                     try:
+                        mark_key_working(self.con)
+                        self.con.commit()
                         self.log(self.status_line(start))
                         if time.time() - last_pool >= POOL_LOG_S:
                             last_pool = time.time()

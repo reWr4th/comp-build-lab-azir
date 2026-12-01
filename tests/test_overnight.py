@@ -16,7 +16,7 @@ from unittest import mock
 
 from cbl import db as dbm
 from cbl.config import Paths, Settings
-from cbl.crawler import FocusCrawler, Screener, keep_awake, key_age_note
+from cbl.crawler import FocusCrawler, Screener, keep_awake, key_age_note, mark_key_working
 from cbl.riot import RiotClient
 from cbl.synth import Focus, build_pools, make_game
 from tests.helpers import fake_ddragon
@@ -162,17 +162,28 @@ class OvernightTest(unittest.TestCase):
         clock = [1_790_000_000]
         with mock.patch.object(dbm, "now", lambda: clock[0]):
             self.assertIsNone(key_age_note(con, "RGAPI-first"))    # first use: remembered
-            clock[0] += 2 * 3600
-            self.assertIn("at most ~22 h left", key_age_note(con, "RGAPI-first"))
-            clock[0] += 14 * 3600
-            note = key_age_note(con, "RGAPI-first")
-            self.assertIn("at most ~8 h left", note)
-            self.assertIn("create a new key", note)
+            clock[0] += 10 * 3600
+            self.assertIsNone(key_age_note(con, "RGAPI-first"))    # even a dev key has 14 h left
+            clock[0] += 6 * 3600
+            note = key_age_note(con, "RGAPI-first")                # 16 h: maybe 8 h left
+            self.assertIn("within ~8 h", note)
+            self.assertIn("If it is the development key", note)
+            self.assertIn("personal key from an approved app doesn't expire", note)
             clock[0] += 9 * 3600
-            self.assertIn("probably expired", key_age_note(con, "RGAPI-first"))
+            self.assertIsNone(key_age_note(con, "RGAPI-first"))    # 25 h: Riot says if it expired
             self.assertIsNone(key_age_note(con, "RGAPI-second"))   # a new key starts over
         stored = str(con.execute("SELECT value FROM meta").fetchall())
         self.assertNotIn("RGAPI", stored)                          # only a fingerprint is kept
+
+    def test_a_key_that_outlives_a_day_is_not_a_development_key(self):
+        con = dbm.connect(Paths(Path(tempfile.mkdtemp())).ensure().db)
+        clock = [1_790_000_000]
+        with mock.patch.object(dbm, "now", lambda: clock[0]):
+            key_age_note(con, "RGAPI-personal")
+            clock[0] += 26 * 3600
+            mark_key_working(con)                                   # still answering after 26 h
+            clock[0] += 14 * 24 * 3600 + 16 * 3600                  # two weeks later, 16 h into a day
+            self.assertIsNone(key_age_note(con, "RGAPI-personal"))
 
     def test_keep_awake_is_harmless_anywhere(self):
         with mock.patch.object(sys, "platform", "linux"):
@@ -180,6 +191,18 @@ class OvernightTest(unittest.TestCase):
         with mock.patch.object(sys, "platform", "win32"):     # no Windows API here: no crash
             self.assertFalse(keep_awake(True))
             self.assertFalse(keep_awake(False))
+        calls = []
+
+        class Kernel32:
+            def SetThreadExecutionState(self, flags):
+                calls.append(flags)
+                return 0                                       # "previous state" 0 is still success
+        fake_ctypes = mock.MagicMock()
+        fake_ctypes.windll.kernel32 = Kernel32()
+        with mock.patch.object(sys, "platform", "win32"), mock.patch.dict(sys.modules, {"ctypes": fake_ctypes}):
+            self.assertTrue(keep_awake(True))
+            self.assertTrue(keep_awake(False))
+        self.assertEqual(calls, [0x80000001, 0x80000000])
 
 
 if __name__ == "__main__":
