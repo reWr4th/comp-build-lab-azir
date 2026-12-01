@@ -225,10 +225,24 @@ class Crawler:
             return True
         return False
 
+    def start_message(self) -> str:
+        return "Starting crawler (Ctrl+C to stop; it resumes where it left off)."
+
+    def status_line(self, start: float) -> str:
+        c = dbm.counts(self.con)
+        rate = self.stored / max(1e-9, (time.time() - start) / 3600)
+        return (f"[{time.strftime('%H:%M:%S')}] stored {self.stored} new "
+                f"({c['matches']} total, ~{rate:.0f}/h) | queued {c['pending']} | "
+                f"players {c['players_crawled']}/{c['players']} | skipped {self.skipped}")
+
+    def done_message(self) -> str:
+        c = dbm.counts(self.con)
+        return f"Done: {c['matches']} matches in the database. Next: python -m cbl build"
+
     def run(self, hours: float | None = None, max_matches: int | None = None) -> None:
         start = time.time()
         last_log = 0.0
-        self.log("Starting crawler (Ctrl+C to stop; it resumes where it left off).")
+        self.log(self.start_message())
         try:
             self.seed_apex()
             while True:
@@ -243,11 +257,7 @@ class Crawler:
                     break
                 if time.time() - last_log > 30:
                     last_log = time.time()
-                    c = dbm.counts(self.con)
-                    rate = self.stored / max(1e-9, (time.time() - start) / 3600)
-                    self.log(f"[{time.strftime('%H:%M:%S')}] stored {self.stored} new "
-                             f"({c['matches']} total, ~{rate:.0f}/h) | queued {c['pending']} | "
-                             f"players {c['players_crawled']}/{c['players']} | skipped {self.skipped}")
+                    self.log(self.status_line(start))
         except KeyboardInterrupt:
             self.log("\nStopped. Run the same command to continue.")
         except RiotKeyError as err:
@@ -255,8 +265,54 @@ class Crawler:
             sys.exit(2)
         finally:
             self.con.commit()
-        c = dbm.counts(self.con)
-        self.log(f"Done: {c['matches']} matches in the database. Next: python -m cbl build")
+        self.log(self.done_message())
+
+
+class SimpleFocusCrawler(Crawler):
+    """The basic way (default): recent ranked games of random Plat+ players (same tier mix as
+    the Plat+ population); every match is checked and only games with the champion are kept
+    (their timeline is downloaded). No hunting for players of the champion, so the games are
+    a plain sample of Plat+ games with it. Steady, but about 3% of games have a given
+    champion, so a personal key gets roughly 80-100 of its games per hour."""
+
+    def __init__(self, client: RiotClient, con: sqlite3.Connection, settings: Settings,
+                 log=None, rng: random.Random | None = None):
+        super().__init__(client, con, settings, log, rng)
+        self.focus = settings.focus_champ
+        self.matches_checked = 0
+        self.hits = 0
+        self._rate_hist: list[tuple[float, int]] = []
+
+    def _accept(self, match: dict, source: str | None) -> bool:
+        parts = (match.get("info") or {}).get("participants") or []
+        has = any(int(p.get("championId", 0)) == self.focus for p in parts)
+        self.matches_checked += 1
+        self.hits += int(has)
+        return has
+
+    def start_message(self) -> str:
+        return (f"Starting crawler: recent Plat+ ranked games, keeping those with champion {self.focus}"
+                " (Ctrl+C to stop; it resumes where it left off).")
+
+    def status_line(self, start: float) -> str:
+        now = time.time()
+        rate = self.stored / max(1e-9, (now - start) / 3600)
+        self._rate_hist.append((now, self.stored))
+        self._rate_hist = [(t, n) for t, n in self._rate_hist if now - t <= 600]
+        t0, n0 = self._rate_hist[0]
+        recent = (self.stored - n0) / ((now - t0) / 3600) if now - t0 >= 120 else rate
+        total = self.con.execute(
+            "SELECT COUNT(DISTINCT match_id) FROM participants WHERE champ = ?", (self.focus,)).fetchone()[0]
+        pending = self.con.execute("SELECT COUNT(*) FROM pending").fetchone()[0]
+        hit = f"{self.hits / self.matches_checked:.1%}" if self.matches_checked else "-"
+        return (f"[{time.strftime('%H:%M:%S')}] stored {self.stored} new ({total} total)"
+                f" | last 10 min ~{recent:.0f}/h (since start ~{rate:.0f}/h)"
+                f" | games checked {self.matches_checked}, with the champion {hit} | queued {pending}")
+
+    def done_message(self) -> str:
+        total = self.con.execute(
+            "SELECT COUNT(DISTINCT match_id) FROM participants WHERE champ = ?", (self.focus,)).fetchone()[0]
+        return f"Done: {total} games with this champion in the database. Next: python -m cbl build"
 
 
 # ---------------------------------------------------------------------------------------

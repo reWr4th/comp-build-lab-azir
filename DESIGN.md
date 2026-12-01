@@ -10,8 +10,17 @@ Azir; 0 = all games, which is the original Comp Build Lab).
 
 ## 0. Focus mode: collecting only Azir games
 
-Match-V5 match histories can't be filtered by champion, and Azir is in ~3% of games, so
-crawling random players wastes ~97% of the match requests. Instead:
+Match-V5 match histories can't be filtered by champion. Two ways are implemented
+(`CRAWL_MODE`):
+
+**simple (default).** Random Plat+ ladder players (tier mix of the Plat+ population), their 20
+most recent ranked games; every match is downloaded and only those with Azir are kept (their
+timeline is then downloaded). A plain sample of Plat+ Azir games. Azir is in ~3% of Plat+
+games, so with ~3,000 match requests per hour this gives ~80-100 Azir games per hour, steadily.
+
+**smart (optional).** Hunts for Azir players to read their histories. Faster at first, but
+it slows down once the best players' games are collected, and it over-represents players who
+play a lot of Azir:
 
 Every game costs 2 match requests (match + timeline; the timeline has no champions, so the
 match comes first), so the ceiling is 50 Azir games per 2 minutes. To approach it:

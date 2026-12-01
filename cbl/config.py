@@ -59,6 +59,7 @@ class Settings:
     platform: str = "euw1"        # League-V4 host (ladders)
     region: str = "europe"         # Match-V5 host (matches, timelines)
     focus_champ: int = AZIR        # keep only games with this champion (0 = all games)
+    crawl_mode: str = "simple"     # simple: random Plat+ games; smart: hunt players of the champion
     crawl_days: int = 28           # only fetch matches from the last N days (~2 patches)
     recrawl_hours: int = 48        # re-check a player's match list after N hours
     ladder_pages: int = 60         # max ladder pages per tier/division
@@ -73,6 +74,7 @@ class Settings:
             api_key=os.environ.get("RIOT_API_KEY", "").strip(),
             platform=os.environ.get("PLATFORM", "euw1").strip().lower(),
             focus_champ=_int("FOCUS_CHAMPION", AZIR),
+            crawl_mode=os.environ.get("CRAWL_MODE", "simple").strip().lower() or "simple",
             region=os.environ.get("REGION", "europe").strip().lower(),
             crawl_days=_int("CRAWL_DAYS", 28),
             recrawl_hours=_int("RECRAWL_HOURS", 48),

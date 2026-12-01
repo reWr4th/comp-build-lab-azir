@@ -12,31 +12,21 @@ updates.
 
 How it works in detail: [DESIGN.md](DESIGN.md).
 
-## Why a separate version
+## How it collects Azir games
 
-Azir is in about 3% of games, so a normal crawler finds ~45 Azir games per hour. Riot's
-match history can't be filtered by champion, and every game costs 2 requests (the match, to
-see who played, then the timeline with the item purchases). So the ceiling is **50 Azir games
-per 2 minutes (~1,500/hour)**, reached only if almost every match requested has Azir. To get
-close, this version:
+By default (`CRAWL_MODE=simple`) it does the basic thing: it takes random Plat+ ladder players
+(same tier mix as the Plat+ population), looks at their 20 most recent ranked games, and keeps
+the ones with an Azir in them. Games without Azir cost one request and are never downloaded
+again; for games with Azir it also downloads the timeline (item purchase times).
 
-1. **Finds real Azir players.** A checker looks up the top 10 champions (by mastery) of
-   players and keeps the ones with Azir in it. It checks the mid laners seen in downloaded
-   games first, then Plat+ ladder players. This uses the `euw1` request budget, which is
-   separate from the match budget, so it doesn't slow down match downloads.
-2. **Pinpoints before downloading a history.** Mastery says when the player last played
-   Azir, so the crawler first asks only for that player's ranked games around that time
-   (1-3 matches). If one has Azir, the player is confirmed as a ranked Azir player.
-3. **Downloads histories only of confirmed players** (up to 100 games each), processes the
-   queue best players first, and drops a player's queue if fewer than 15% of their checked
-   games had Azir.
-4. Azir players met in any downloaded game are added too (after checking they're Plat+).
-5. **Never sits idle:** when there's no Azir player to follow, it checks recent games of
-   random Plat+ players; every Azir game found there confirms another Azir player.
+That gives a plain, representative sample of Plat+ Azir games. It is steady, but only about 3%
+of Plat+ games have an Azir and every game checked costs a request, so a personal key gets
+roughly **80-100 Azir games per hour**. The status line shows the real rate and the share of
+checked games that had Azir.
 
-The status line shows the **hit rate** (share of downloaded matches that had Azir) and the
-games per hour. It starts slower for the first minutes, while the first Azir players are
-found and confirmed.
+`CRAWL_MODE=smart` instead hunts for Azir players (mastery checks, then their match histories).
+It is much faster at first but slows down once the best players' games are collected, and it
+over-represents players who play a lot of Azir. See DESIGN.md.
 
 ---
 
@@ -79,8 +69,8 @@ python -m cbl serve --demo
 python -m cbl crawl
 ```
 
-At first it prints `looking for players of this champion...` while it checks ladder players;
-then the Azir games start coming in. A good run shows a hit rate well above 50%. Stop it any time with **Ctrl+C** and run it again to
+Right after a restart it may print `rate limited (application), waiting 80s`: the previous
+run used up the request budget of the last 2 minutes. That's normal. Stop it any time with **Ctrl+C** and run it again to
 continue. Check progress with:
 
 ```
@@ -116,7 +106,7 @@ choose the 5 enemies and press **Optimize my build and runes for this game**.
 
 | Command | What it does |
 |---|---|
-| `python -m cbl crawl` | Collect Plat+ EUW ranked games with Azir (`--hours 8`, `--max-matches 5000`) |
+| `python -m cbl crawl` | Collect Plat+ EUW ranked games with Azir (`--hours 8`, `--max-matches 500`) |
 | `python -m cbl status` | Games stored, games with Azir per role, Azir players found |
 | `python -m cbl build` | Train the model and compute the Azir stats (`--patches 2`, `--min-games 150`) |
 | `python -m cbl serve` | Start the app (`--lan` for your phone, `--port 8000`) |
@@ -130,6 +120,7 @@ Tests: `python -m unittest discover -s tests -t .`
 |---|---|---|
 | `RIOT_API_KEY` | | Your key from developer.riotgames.com |
 | `FOCUS_CHAMPION` | 268 (Azir) | Champion id to collect games for; `0` = all games, like the original |
+| `CRAWL_MODE` | simple | `simple` = random recent Plat+ games, keep those with Azir; `smart` = hunt Azir players |
 | `CRAWL_DAYS` | 28 | Only collect games from the last N days (about 2 patches) |
 | `STATS_PATCHES` | 2 | Build stats from the N most recent patches |
 | `MIN_GAMES` | 150 | Games needed before a role gets stats |
