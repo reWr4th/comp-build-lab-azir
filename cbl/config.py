@@ -29,6 +29,59 @@ DIVISION_TIERS = ["PLATINUM", "EMERALD", "DIAMOND"]
 DIVISIONS = ["I", "II", "III", "IV"]
 APEX_TIERS = ["MASTER", "GRANDMASTER", "CHALLENGER"]
 
+# Servers ("platforms": ladders, mastery) and the world region whose host serves their match
+# data. Each host has its own request budget, so servers of different regions are crawled
+# side by side without slowing each other down. (PH2 and TH2 were merged into SG2.)
+REGION_OF = {
+    "euw1": "europe", "eun1": "europe", "tr1": "europe", "ru": "europe", "me1": "europe",
+    "na1": "americas", "br1": "americas", "la1": "americas", "la2": "americas",
+    "kr": "asia", "jp1": "asia",
+    "oc1": "sea", "sg2": "sea", "tw2": "sea", "vn2": "sea",
+}
+ALL_PLATFORMS = list(REGION_OF)
+REGION_LABELS = {"europe": "Europe", "americas": "Americas", "asia": "Asia", "sea": "SEA"}
+PLATFORM_LABELS = {"euw1": "EUW", "eun1": "EUNE", "tr1": "TR", "ru": "RU", "me1": "ME", "na1": "NA",
+                   "br1": "BR", "la1": "LAN", "la2": "LAS", "kr": "KR", "jp1": "JP", "oc1": "OCE",
+                   "sg2": "SG", "tw2": "TW", "vn2": "VN"}
+_PLATFORM_NAMES = {label.lower(): p for p, label in PLATFORM_LABELS.items()} | {"sg": "sg2", "oce": "oc1"}
+
+
+def parse_platforms(raw: str | None) -> tuple[list[str], list[str]]:
+    """PLATFORMS from .env: 'all', or a list of servers and world regions like
+    'euw1,kr,na1', 'EUW, KR, NA' or 'europe, asia'.
+    Returns (platforms, names that are not a server or region)."""
+    raw = (raw or "all").strip().lower()
+    if raw in ("", "all", "*"):
+        return list(ALL_PLATFORMS), []
+    out, bad = [], []
+    for name in raw.replace(";", ",").replace(" ", ",").split(","):
+        name = name.strip()
+        if not name:
+            continue
+        if name in REGION_LABELS:
+            found = [p for p in ALL_PLATFORMS if REGION_OF[p] == name]
+        else:
+            p = name if name in REGION_OF else _PLATFORM_NAMES.get(name)
+            found = [p] if p else []
+        if not found:
+            bad.append(name)
+        out += [p for p in found if p not in out]
+    return out, bad
+
+
+def regions_of(platforms) -> list[tuple[str, list[str]]]:
+    """[(region, its servers among `platforms`), ...]: one crawler per world region, since
+    the servers of a region share that region's match budget."""
+    return [(region, [p for p in platforms if REGION_OF.get(p) == region]) for region in REGION_LABELS
+            if any(REGION_OF.get(p) == region for p in platforms)]
+
+
+def platform_of(match_id: str | None) -> str | None:
+    """'EUW1_7234567890' -> 'euw1' (match IDs start with their server)."""
+    if not match_id or "_" not in match_id:
+        return None
+    return match_id.split("_", 1)[0].lower()
+
 
 def load_env(path: Path | None = None) -> None:
     """Read KEY=VALUE lines from .env into os.environ (existing variables win)."""
@@ -66,11 +119,16 @@ class Settings:
     min_games: int = 150           # min games for a champion-role to get a stats file
     live_insecure: bool = False    # skip cert check for the local game client (127.0.0.1 only)
     keep_awake: bool = True        # Windows: keep the PC from sleeping while the crawler runs
+    platforms: list | None = None  # servers to crawl (None = only `platform`)
+    unknown_platforms: list = field(default_factory=list)
 
     @classmethod
     def from_env(cls) -> "Settings":
         load_env()
+        platforms, unknown = parse_platforms(os.environ.get("PLATFORMS"))
         return cls(
+            platforms=platforms,
+            unknown_platforms=unknown,
             api_key=os.environ.get("RIOT_API_KEY", "").strip(),
             platform=os.environ.get("PLATFORM", "euw1").strip().lower(),
             focus_champ=_int("FOCUS_CHAMPION", AZIR),

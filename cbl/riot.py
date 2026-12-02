@@ -29,6 +29,18 @@ RATE_LIMIT_TRIES = 20     # 429 "wait": honour Retry-After this many times
 OFFLINE_TRIES = 64        # no connection: keep trying for about an hour (one try a minute)
 
 
+_OUT = threading.Lock()
+
+
+def say(msg: str, err: bool = False) -> None:
+    """Print one line. Several threads print at once (one crawler per region, one player
+    checker per server): this keeps their lines whole instead of mixed together."""
+    stream = sys.stderr if err else sys.stdout
+    with _OUT:
+        stream.write(f"{msg}\n")
+        stream.flush()
+
+
 class RiotKeyError(RuntimeError):
     """The API key is missing, expired or not allowed (401/403)."""
 
@@ -125,10 +137,11 @@ class RiotClient:
         self.region = region
         self.opener = opener or urllib.request.urlopen
         self.sleep = sleep
-        self.log = log or (lambda msg: print(msg, file=sys.stderr, flush=True))
+        self.log = log or (lambda msg: say(msg, err=True))
         self.app_limiters: dict[str, SlidingWindowLimiter] = {}
         self.method_limiters: dict[tuple[str, str], SlidingWindowLimiter] = {}
         self.requests_made = 0
+        self.accepted = 0            # answers that accepted the key (2xx or 404)
         self.seconds_waited = 0.0
 
     # -- limiters ---------------------------------------------------------------------
@@ -186,6 +199,7 @@ class RiotClient:
                 status = err.code
                 headers = err.headers or {}
                 if status == 404:
+                    self.accepted += 1
                     return None
                 if status in (401, 403):
                     raise RiotKeyError(
@@ -197,14 +211,14 @@ class RiotClient:
                 if status == 429 and attempt <= RATE_LIMIT_TRIES:
                     retry = float(headers.get("Retry-After") or 5)
                     kind = headers.get("X-Rate-Limit-Type", "unknown")
-                    self.log(f"  rate limited ({kind}), waiting {retry:.0f}s")
+                    self.log(f"  {host}: rate limited ({kind}), waiting {retry:.0f}s")
                     self._app_limiter(host).penalize(retry)
                     continue
                 if 500 <= status < 600:
                     server_errors += 1
                     if server_errors < SERVER_ERROR_TRIES:
                         delay = min(MAX_DELAY, 2 ** server_errors)
-                        self.log(f"  Riot server error {status}, retrying in {delay}s")
+                        self.log(f"  {host}: Riot server error {status}, retrying in {delay}s")
                         self.sleep(delay)
                         continue
                 body = ""
@@ -221,13 +235,14 @@ class RiotClient:
                 offline_since = offline_since or time.monotonic()
                 delay = min(MAX_DELAY, 2 ** min(offline, 6))
                 down = (time.monotonic() - offline_since) / 60
-                self.log(f"  network error ({err}), retrying in {delay}s"
+                self.log(f"  {host}: network error ({err}), retrying in {delay}s"
                          + (f" (no connection for {down:.0f} min)" if down >= 1 else ""))
                 self.sleep(delay)
                 continue
             try:
                 with resp:
                     self.requests_made += 1
+                    self.accepted += 1
                     self._update_limits(host, method, resp.headers)
                     body = resp.read()
                 return json.loads(body.decode("utf-8"))
@@ -238,7 +253,7 @@ class RiotClient:
                 if garbled >= GARBLED_TRIES:
                     raise RiotHTTPError(0, url, f"answer cut off or garbled {garbled} times ({err})") from None
                 delay = min(MAX_DELAY, 2 ** garbled)
-                self.log(f"  download cut off or garbled ({str(err)[:80]}), retrying in {delay}s")
+                self.log(f"  {host}: download cut off or garbled ({str(err)[:80]}), retrying in {delay}s")
                 self.sleep(delay)
                 continue
 

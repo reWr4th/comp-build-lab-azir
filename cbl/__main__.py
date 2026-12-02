@@ -1,6 +1,7 @@
 """Command line: python -m cbl <command>
 
-  crawl    collect Plat+ EUW ranked games from the Riot API (needs RIOT_API_KEY in .env)
+  crawl    collect Plat+ ranked games from the Riot API, on every server by default
+           (needs RIOT_API_KEY in .env; PLATFORMS=euw1,kr,... picks the servers)
   build    train the win-probability model and compute the stats files
   serve    start the app in your browser (add --lan to open it on your phone)
   status   show what is in the database
@@ -28,15 +29,21 @@ def _ddragon(paths: Paths):
 
 
 def cmd_crawl(args, settings: Settings) -> None:
-    from .crawler import Crawler, FocusCrawler, keep_awake, key_age_note
+    from .config import REGION_LABELS, REGION_OF, regions_of
+    from .crawler import Crawler, FocusCrawler, keep_awake, key_age_note, run_world
     from .riot import RiotClient, RiotKeyError
     paths = Paths.for_mode(False).ensure()
+    platforms = settings.platforms or [settings.platform]
+    if settings.unknown_platforms:
+        print(f"Not servers, left out of PLATFORMS: {', '.join(settings.unknown_platforms)}")
+    if not platforms:
+        sys.exit("PLATFORMS in .env names no known server (for example: PLATFORMS=all or PLATFORMS=euw1,kr,na1).")
     try:
-        client = RiotClient(settings.api_key, settings.platform, settings.region)
-        screener_client = RiotClient(settings.api_key, settings.platform, settings.region)
+        RiotClient(settings.api_key)      # fails early without a key
     except RiotKeyError as err:
         sys.exit(str(err))
     con = dbm.connect(paths.db)
+    dbm.adopt_platforms(con, settings.platform)
     note = key_age_note(con, settings.api_key)
     if note:
         print(note)
@@ -45,9 +52,16 @@ def cmd_crawl(args, settings: Settings) -> None:
         print("Keeping this PC from going to sleep while the crawler runs (the screen can still turn off).")
     try:
         if settings.focus_champ:
-            FocusCrawler(client, con, settings, screener_client=screener_client, db_path=paths.db).run(
-                hours=args.hours, max_matches=args.max_matches)
+            # One crawler per world region: the servers of a region share its match budget,
+            # each server has its own budget for ladders and mastery.
+            crawlers = [FocusCrawler(
+                RiotClient(settings.api_key, here[0], region), con, settings, platforms=here,
+                screener_clients={p: RiotClient(settings.api_key, p, region) for p in here},
+                db_path=paths.db, tag=REGION_LABELS[region] if len(platforms) > 1 else "")
+                for region, here in regions_of(platforms)]
+            run_world(crawlers, hours=args.hours, max_matches=args.max_matches)
         else:
+            client = RiotClient(settings.api_key, settings.platform, REGION_OF.get(settings.platform, settings.region))
             crawler = Crawler(client, con, settings)
             crawler.error_log = paths.base / "crawler_errors.log"
             crawler.run(hours=args.hours, max_matches=args.max_matches)
@@ -114,8 +128,9 @@ def cmd_status(args, settings: Settings) -> None:
                             (window,)).fetchone()[0]
         checked = con.execute("SELECT COUNT(*) FROM players WHERE screened = 1").fetchone()[0]
         print(f"Players who played it lately: {found} (players checked: {checked})")
-        from .pool import pool_lines
-        for line in pool_lines(con, f, settings.crawl_days):
+        from .crawler import world_lines
+        dbm.adopt_platforms(con, settings.platform)
+        for line in world_lines(con, settings, settings.platforms or [settings.platform]):
             print(line)
 
 

@@ -214,14 +214,14 @@ class EstimateTest(PoolTestBase):
         self.assertGreaterEqual(est["cov_high"], est["coverage"])
         lines = pool.pool_lines(self.con, AZIR, 28)
         self.assertTrue(lines[0].startswith(
-            "Pool status: 0.18% of the total matches pool have already been analyzed (4,000 of ~2,240,000"
+            "Pool status (EUW): 0.18% of the total matches pool have already been analyzed (4,000 of ~2,240,000"
             " Plat+ ranked games from the last 28 days, 500 of them with Azir"), lines[0])
-        self.assertIn("Azir games by rank: Plat 0%, Emerald 50%, Diamond 50%, Master+ 0%"
+        self.assertIn("Azir games by rank (EUW): Plat 0%, Emerald 50%, Diamond 50%, Master+ 0%"
                       " | all Plat+ games: Plat 25%, Emerald 25%, Diamond 25%, Master+ 25%", lines[1])
 
     def test_not_ready_says_what_is_missing(self):
         lines = pool.pool_lines(self.con, AZIR, 28)
-        self.assertTrue(lines[0].startswith("Pool status: still measuring the pool (ladders counted 0/15"))
+        self.assertTrue(lines[0].startswith("Pool status (EUW): still measuring the pool (ladders counted 0/15"))
         self.assertFalse(pool.pool_estimate(self.con, AZIR, 28)["ready"])
 
     def test_games_older_than_the_window_do_not_count(self):

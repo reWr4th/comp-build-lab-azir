@@ -4,8 +4,8 @@ A local app that recommends runes, summoner spells, starter, boots and a full it
 for **Azir** against **a specific enemy composition**, and updates the build during the game
 as enemies get fed or fall behind.
 
-Data scope: **EUW, Ranked Solo/Duo (queue 420), Platinum and above, only games with Azir**,
-the two most recent patches. The champion is a setting (`FOCUS_CHAMPION`, default 268 =
+Data scope: **all servers, Ranked Solo/Duo (queue 420), Platinum and above, only games with
+Azir**, the two most recent patches. The champion is a setting (`FOCUS_CHAMPION`, default 268 =
 Azir; 0 = all games, which is the original Comp Build Lab).
 
 ## 0. Focus mode: collecting only Azir games
@@ -16,14 +16,16 @@ crawling random players wastes ~97% of the match requests. Instead:
 Every game costs 2 match requests (match + timeline; the timeline has no champions, so the
 match comes first), so the ceiling is 50 Azir games per 2 minutes. To approach it:
 
-1. **Screener thread** (platform host `euw1`, its own rate budget): takes Plat+ ladder
+1. **Screener thread** (one per server, on its platform host `euw1`, `kr`..., each with its
+   own rate budget): takes Plat+ ladder
    players with the same tier mix as before and fetches their **top 10 champions by mastery**
    (Champion-Mastery-V4 top). A player is an Azir player only if Azir is in that top 10; we
    keep his points, his share of the top-10 points and the last time he played Azir. Order:
    Azir players met in games (rank check first, League-V4 entries by PUUID), then the mid
    laners of downloaded games (rank checked only if Azir is in their top 10), then ladder
    players.
-2. **Pinpoint** (main thread, regional host `europe`): for an Azir player who played him
+2. **Pinpoint** (the region's work thread, regional host `europe`, `asia`...): for an Azir
+   player who played him
    within the crawl window (28 days), ask only for the ranked games that started between 90
    minutes before and 10 minutes after that last play time (1-3 IDs). Each match is
    downloaded; the timeline only if Azir is in it. A hit confirms a ranked Azir player.
@@ -45,8 +47,32 @@ exploring. Diamond+ is about 13% of Plat+ players (late 2026) but gets 22% becau
 played more there; population weights were considered and rejected because they would move
 checks from where Azir players are most common to where they are rarest.
 
+**Servers.** Riot's rate limits apply per routing value, so every server's platform host
+(ladders, mastery, ranks) and every world region's match host has its own budget. The
+crawler runs one work thread per world region (`europe`: EUW, EUNE, TR, RU, ME; `americas`:
+NA, BR, LAN, LAS; `asia`: KR, JP; `sea`: OCE, SG, TW, VN) and one player checker per server,
+all in parallel (`run_world`). A player's server is stored with him (`players.platform`,
+from the ladder or from the match ID `EUW1_...` of the game he was met in); each checker only
+takes players of its server, and each work thread only players and queued match IDs of its
+region's servers, so every request goes to the host that serves it. One server alone runs
+out: after ~18k Azir games on EUW (about half of its Plat+ Azir games of a month) the hit
+rate fell to single digits and 50-90 games came in per hour. With all servers the crawler
+has four match budgets and a much larger pool. In a simulation (`sim/world_sim.py`, not in
+the repository) where EUW alone had fallen to a 3% hit rate and ~30 games per hour, adding 8
+other servers gave ~2,500 per hour; the simulated servers were small and fresh, so the real
+gain is smaller, but each region used its whole budget. With only EUW the crawler sends
+exactly the requests of the one-server version (same simulation, two seeds, identical
+results). A server that answers 401/403 while the key
+works on the others is left out of the run; refused everywhere means the key itself (the
+run stops with the key message). `PLATFORMS` limits the servers; a database from the
+one-server version is adopted as `euw1` (`db.adopt_platforms`).
+
+Lowering the app's per-matchup thresholds was the alternative and was rejected: the model
+already uses every game, with empirical-Bayes shrinkage towards the general build, so a
+lower threshold would only show the same estimates with more noise.
+
 **Pool status** (`cbl/pool.py`, printed every 15 minutes and by `status`): the share of all
-Plat+ EUW ranked games of the crawl window that the crawler has downloaded and checked
+Plat+ EUW ranked games (the home server, `PLATFORM`) of the crawl window that the crawler has downloaded and checked
 (stored with Azir + skipped without). Skipped games keep no date, but match IDs grow with
 time, so the newest stored game older than the window marks the cut among skipped IDs too.
 Riot can't list games by rank, so the pool size is estimated per rank group as
@@ -234,12 +260,14 @@ crawler  ──►  SQLite (data/cbl.db)  ──►  build  ──►  data/stat
 - Dependencies: Python 3.10+ and `numpy`.
 
 ### Rate budget (personal key: 20 req/s, 100 req/2 min per routing value)
-Match data uses the `europe` routing value: ~72k requests/day → ~30k matches/day if the
-crawler runs 24/7 (2 requests per match). Ladder pages use `euw1` (separate budget).
+Each world region's match host (`europe`, `americas`, `asia`, `sea`): ~72k requests/day →
+~30k matches/day if the crawler runs 24/7 (2 requests per match), four times that for all
+regions. Ladder pages, mastery and ranks use each server's own platform host (separate
+budgets).
 
 ---
 
 ## 5. Later (v2)
 - Champ select auto-fill (League Client API: unofficial, so not in v1).
 - Ally composition.
-- More regions; production key and hosting if it ever goes public.
+- Production key and hosting if it ever goes public.

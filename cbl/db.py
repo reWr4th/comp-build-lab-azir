@@ -41,14 +41,17 @@ CREATE TABLE IF NOT EXISTS players (
     focus_hits INTEGER DEFAULT 0,     -- ... of which had the focus champion
     focus_share REAL DEFAULT 0,       -- its share of the player's top-5 mastery (0 = not in top 5)
     stage INTEGER DEFAULT 0,          -- 0 new, 1 pinpointed, 2 history queued
-    mid_seen INTEGER DEFAULT 0        -- seen playing mid in a downloaded game (checked first)
+    mid_seen INTEGER DEFAULT 0,       -- seen playing mid in a downloaded game (checked first)
+    platform TEXT DEFAULT 'euw1'      -- the player's server (euw1, kr, na1...)
 );
 CREATE INDEX IF NOT EXISTS players_crawl ON players(last_crawled);
 CREATE INDEX IF NOT EXISTS players_tier ON players(tier, last_crawled);
 
-CREATE TABLE IF NOT EXISTS ladder (
-    tier TEXT, division TEXT, page INTEGER, fetched INTEGER, n INTEGER,
-    PRIMARY KEY (tier, division, page)
+-- Ladder pages already read, per server. (Older databases had a "ladder" table for one
+-- server; adopt_platforms() moves it here.)
+CREATE TABLE IF NOT EXISTS ladder_pages (
+    platform TEXT, tier TEXT, division TEXT, page INTEGER, fetched INTEGER, n INTEGER,
+    PRIMARY KEY (platform, tier, division, page)
 );
 
 CREATE TABLE IF NOT EXISTS pending (
@@ -114,13 +117,15 @@ MIGRATIONS = {
     "players": [("screened", "INTEGER DEFAULT 0"), ("focus_points", "INTEGER DEFAULT 0"),
                 ("focus_last", "INTEGER DEFAULT 0"), ("focus_seen", "INTEGER DEFAULT 0"),
                 ("focus_hits", "INTEGER DEFAULT 0"), ("focus_share", "REAL DEFAULT 0"),
-                ("stage", "INTEGER DEFAULT 0"), ("mid_seen", "INTEGER DEFAULT 0")],
+                ("stage", "INTEGER DEFAULT 0"), ("mid_seen", "INTEGER DEFAULT 0"),
+                ("platform", "TEXT DEFAULT 'euw1'")],
     "pending": [("source", "TEXT")],
 }
 LATE_INDEXES = """
 CREATE INDEX IF NOT EXISTS players_screen ON players(tier, screened);
 CREATE INDEX IF NOT EXISTS players_focus ON players(focus_last);
 CREATE INDEX IF NOT EXISTS players_mid ON players(mid_seen, screened);
+CREATE INDEX IF NOT EXISTS players_platform ON players(platform, tier, screened);
 CREATE INDEX IF NOT EXISTS matches_created ON matches(created);
 """
 
@@ -144,6 +149,24 @@ def connect(path: Path, timeout: float = 60) -> sqlite3.Connection:
     con.execute("INSERT OR IGNORE INTO meta(key, value) VALUES ('schema', ?)", (str(SCHEMA_VERSION),))
     con.commit()
     return con
+
+
+def adopt_platforms(con: sqlite3.Connection, home: str) -> None:
+    """One time, when a database from the one-server crawler meets the multi-server one:
+    everything in it came from the server it was crawling (`home`, normally euw1)."""
+    if get_meta(con, "multi_platform") == "1":
+        return
+    if home != "euw1":            # new columns default to euw1
+        con.execute("UPDATE players SET platform = ?", (home,))
+    if con.execute("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'ladder'").fetchone():
+        con.execute("INSERT OR IGNORE INTO ladder_pages(platform, tier, division, page, fetched, n)"
+                    " SELECT ?, tier, division, page, fetched, n FROM ladder", (home,))
+        con.execute("DROP TABLE ladder")
+    seeded = get_meta(con, "apex_seeded")
+    if seeded:
+        set_meta(con, f"apex_seeded:{home}", seeded)
+    set_meta(con, "multi_platform", "1")
+    con.commit()
 
 
 def get_meta(con: sqlite3.Connection, key: str, default: str | None = None) -> str | None:
@@ -202,7 +225,7 @@ def counts(con: sqlite3.Connection) -> dict:
         "skipped": q("SELECT COUNT(*) FROM skipped"),
         "players": q("SELECT COUNT(*) FROM players"),
         "players_crawled": q("SELECT COUNT(*) FROM players WHERE last_crawled > 0"),
-        "ladder_pages": q("SELECT COUNT(*) FROM ladder"),
+        "ladder_pages": q("SELECT COUNT(*) FROM ladder_pages"),
     }
 
 

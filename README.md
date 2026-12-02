@@ -2,7 +2,8 @@
 
 The Azir version of [Comp Build Lab](https://github.com/reWr4th/comp-build-lab): runes, summoner
 spells, starter, boots and a full item build **for Azir against a specific enemy composition**,
-built only from Platinum+ EUW ranked games **that have Azir in them**. During the game, the
+built only from Platinum+ ranked games **that have Azir in them**, from every server (EUW, KR,
+NA, ...). During the game, the
 "threat tower" lets you (or the live game data) move enemies up as they get fed, and the build
 updates.
 
@@ -17,13 +18,15 @@ How it works in detail: [DESIGN.md](DESIGN.md).
 Azir is in about 3% of games, so a normal crawler finds ~45 Azir games per hour. Riot's
 match history can't be filtered by champion, and every game costs 2 requests (the match, to
 see who played, then the timeline with the item purchases). So the ceiling is **50 Azir games
-per 2 minutes (~1,500/hour)**, reached only if almost every match requested has Azir. To get
-close, this version:
+per 2 minutes (~1,500/hour) per world region** (Europe, Americas, Asia, SEA: each has its own
+request budget), reached only if almost every match requested has Azir. To get close, this
+version:
 
 1. **Finds real Azir players.** A checker looks up the top 10 champions (by mastery) of
    players and keeps the ones with Azir in it. It checks the mid laners seen in downloaded
-   games first, then Plat+ ladder players. This uses the `euw1` request budget, which is
-   separate from the match budget, so it doesn't slow down match downloads.
+   games first, then Plat+ ladder players. This uses each server's own request budget
+   (`euw1`, `kr`...), which is separate from the match budget, so it doesn't slow down match
+   downloads.
 2. **Pinpoints before downloading a history.** Mastery says when the player last played
    Azir, so the crawler first asks only for that player's ranked games around that time
    (1-3 matches). If one has Azir, the player is confirmed as a ranked Azir player.
@@ -79,15 +82,49 @@ python -m cbl serve --demo
 python -m cbl crawl
 ```
 
-At first it prints `looking for players of this champion...` while it checks ladder players;
-then the Azir games start coming in. A good run shows a hit rate well above 50%. Stop it any time with **Ctrl+C** and run it again to
-continue. Check progress with:
+At first it prints `waiting for the player checker...` while it checks ladder players; then
+the Azir games start coming in. Stop it any time with **Ctrl+C** and run it again to continue.
+Check progress with:
 
 ```
 python -m cbl status
 ```
 
-It shows how many games with Azir you have, per role, and how many Azir players were found.
+It shows how many games with Azir you have, per role and per server, and how many Azir players
+were found.
+
+### Servers
+
+The crawler collects games on all 15 servers at once: one crawler per world region (Europe,
+Americas, Asia, SEA), each with its own match budget, and one player checker per server, each
+with its own budget too. A single server runs out: after ~18,000 Azir games on EUW alone,
+more than half of its Plat+ Azir games of the month were already stored, the hit rate fell to
+single digits and only 50-90 new games came in per hour. The other servers have several
+times as many Azir games to find, and there are four match budgets instead of one. EUW keeps
+going inside the Europe budget, which it shares with EUNE, TR, RU and ME; the crawler spends
+each budget where the hit rate is best, so at first most Europe games will come from the other
+European servers.
+
+The first minutes on new servers are slower, while their checkers find the first Azir
+players. Each region prints its own line every minute, plus one line for all of them, for
+example:
+
+```
+[22:41:03] Asia: stored 120 new (1,310 total) | last 10 min ~150/h (since start ~140/h) | hit rate 20% | ...
+[22:41:05] All servers: stored 450 new (18,950 total) | last 10 min ~520/h (since start ~480/h)
+```
+
+Lines that start with `[KR]`, `[NA]`... come from that server's player checker. Every 15
+minutes there is also `Azir games by server (last 28 days): EUW 9,812, KR 2,140, NA 1,520, ...`.
+
+To crawl only some servers, set `PLATFORMS` in `.env`, with server names (`EUW, KR, NA`) or
+world regions (`europe, asia`); `PLATFORMS=EUW` gives the one-server crawler of before. A
+server that refuses your key is left out of the run with a message, and the others carry on.
+
+Items, runes and patches are the same on every server, and only Plat+ games are used, so the
+extra games go into the same stats as the EUW ones. Players on different servers play a bit
+differently, but for matchups against less common champions the number of games is what
+limits the recommendations.
 
 ### Ranks
 
@@ -103,11 +140,12 @@ fewer for Diamond because it is smaller.
 Every 15 minutes the crawler prints a pool status, for example:
 
 ```
-Pool status: 1.84% of the total matches pool have already been analyzed (61,200 of ~3,330,000 Plat+ ranked games from the last 28 days, 9,870 of them with Azir; likely 1.67% to 2.05%)
-  Azir games by rank: Plat 38%, Emerald 35%, Diamond 20%, Master+ 7% | all Plat+ games: Plat 47%, Emerald 37%, Diamond 13%, Master+ 3%
+Pool status (EUW): 1.84% of the total matches pool have already been analyzed (61,200 of ~3,330,000 Plat+ ranked games from the last 28 days, 9,870 of them with Azir; likely 1.67% to 2.05%)
+  Azir games by rank (EUW): Plat 38%, Emerald 35%, Diamond 20%, Master+ 7% | all Plat+ games: Plat 47%, Emerald 37%, Diamond 13%, Master+ 3%
 ```
 
-The pool is every Plat+ EUW ranked game of the last 28 days. "Analyzed" means the crawler
+The pool is every Plat+ EUW ranked game of the last 28 days (only EUW is measured, so the
+other servers don't take any extra requests for it). "Analyzed" means the crawler
 downloaded the game and checked it for Azir; games without Azir are skipped. The percentage
 stays small on purpose, because the crawler only opens games that are likely to have Azir.
 Riot can't count games by rank, so the size of the pool is estimated from two measurements:
@@ -185,8 +223,8 @@ choose the 5 enemies and press **Optimize my build and runes for this game**.
 
 | Command | What it does |
 |---|---|
-| `python -m cbl crawl` | Collect Plat+ EUW ranked games with Azir (`--hours 8`, `--max-matches 5000`) |
-| `python -m cbl status` | Games stored, games with Azir per role, Azir players found, pool status |
+| `python -m cbl crawl` | Collect Plat+ ranked games with Azir on every server (`--hours 8`, `--max-matches 5000`) |
+| `python -m cbl status` | Games stored, games with Azir per role and per server, Azir players found, pool status |
 | `python -m cbl build` | Train the model and compute the Azir stats (`--patches 2`, `--min-games 150`) |
 | `python -m cbl serve` | Start the app (`--lan` for your phone, `--port 8000`) |
 | `python -m cbl demo` | Create made-up Azir games to try the interface |
@@ -202,7 +240,8 @@ Tests: `python -m unittest discover -s tests -t .`
 | `CRAWL_DAYS` | 28 | Only collect games from the last N days (about 2 patches) |
 | `STATS_PATCHES` | 2 | Build stats from the N most recent patches |
 | `MIN_GAMES` | 150 | Games needed before a role gets stats |
-| `PLATFORM` / `REGION` | `euw1` / `europe` | Server for ladders / match data |
+| `PLATFORMS` | all | Servers to crawl: `all`, or names like `EUW, KR, NA` or regions like `europe, asia` |
+| `PLATFORM` | `euw1` | Home server: the one the pool status measures |
 | `LIVE_INSECURE_LOCALHOST` | 0 | Set to 1 only if the live connection to the game fails with a certificate error |
 
 ---

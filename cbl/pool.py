@@ -28,8 +28,8 @@ import random
 import sqlite3
 
 from . import db as dbm
-from .config import APEX_TIERS, DIVISION_TIERS, DIVISIONS, RANKED_SOLO_QUEUE, Settings
-from .riot import RiotClient, RiotHTTPError
+from .config import APEX_TIERS, DIVISION_TIERS, DIVISIONS, PLATFORM_LABELS, RANKED_SOLO_QUEUE, Settings
+from .riot import RiotClient, RiotHTTPError, say
 
 PAGE = 205                    # players per ladder page
 ROUND_S = 3 * 86400           # count the ladders and draw a new sample every 3 days
@@ -59,11 +59,12 @@ class PoolMeter:
     player checker's thread, one request at a time, only when it has time to spare."""
 
     def __init__(self, client: RiotClient, con: sqlite3.Connection, settings: Settings,
-                 log=None, rng: random.Random | None = None):
+                 log=None, rng: random.Random | None = None, platform: str | None = None):
+        self.platform = platform or settings.platform
         self.client = client
         self.con = con
         self.settings = settings
-        self.log = log or (lambda msg: print(msg, flush=True))
+        self.log = log or say
         self.rng = rng or random.Random()
         self.requests = 0
         self._last = -1e18
@@ -77,7 +78,8 @@ class PoolMeter:
         q = ",".join("?" * len(PLUS_TIERS))
         waiting = self.con.execute(
             "SELECT COUNT(*) FROM players WHERE stage = 0 AND focus_share > 0 AND focus_last >= ?"
-            f" AND focus_hits = 0 AND tier IN ({q})", (window, *PLUS_TIERS)).fetchone()[0]
+            f" AND focus_hits = 0 AND tier IN ({q}) AND platform = ?",
+            (window, *PLUS_TIERS, self.platform)).fetchone()[0]
         return waiting >= SPARE
 
     def step(self) -> bool:
@@ -121,6 +123,7 @@ class PoolMeter:
                     return lambda tier=tier, div=div, last=last: self._sample_page(tier, div, last)
         self.con.execute("DELETE FROM pool_activity WHERE (t1 IS NULL AND t0 < ?) OR t1 < ?",
                          (now - KEEP_S, now - ACTIVITY_KEEP_S))
+        self.con.commit()    # never hold the write lock during a download
         row = self.con.execute("SELECT puuid FROM pool_activity WHERE t1 IS NULL AND t0 <= ? ORDER BY t0 LIMIT 1",
                                (now - RECHECK_S,)).fetchone()
         if row:
@@ -189,26 +192,47 @@ class PoolMeter:
 
 # -- the estimate ---------------------------------------------------------------------------
 GAME_ID = "CAST(substr(match_id, instr(match_id, '_') + 1) AS INTEGER)"
+SERVER = "lower(substr(match_id, 1, instr(match_id, '_') - 1))"
 
 
-def analyzed_games(con: sqlite3.Connection, focus: int, since: int) -> tuple[int, int]:
+def _server_cond(platform: str | None, col: str = "match_id") -> tuple[str, tuple]:
+    """SQL condition for match IDs of one server (all servers if platform is None)."""
+    if not platform:
+        return "1", ()
+    return f"lower(substr({col}, 1, instr({col}, '_') - 1)) = ?", (platform.lower(),)
+
+
+def analyzed_games(con: sqlite3.Connection, focus: int, since: int, platform: str | None = None) -> tuple[int, int]:
     """(games downloaded and checked, of which with the champion) among games played since
-    `since`. Skipped games keep no date, but match IDs grow with time, so the newest stored
-    game older than `since` marks where the window starts among skipped IDs too."""
-    cut = con.execute(f"SELECT MAX({GAME_ID}) FROM matches WHERE created < ?", (since,)).fetchone()[0] or 0
-    stored = con.execute("SELECT COUNT(*) FROM matches WHERE created >= ?", (since,)).fetchone()[0]
-    skipped = con.execute(f"SELECT COUNT(*) FROM skipped WHERE reason = ? AND {GAME_ID} > ?",
-                          (CHECKED, cut)).fetchone()[0]
-    with_focus = stored_games(con, focus, since)
+    `since` (on one server). Skipped games keep no date, but match IDs grow with time on
+    each server, so the newest stored game older than `since` marks where the window starts
+    among skipped IDs too."""
+    cond, args = _server_cond(platform)
+    cut = con.execute(f"SELECT MAX({GAME_ID}) FROM matches WHERE created < ? AND {cond}",
+                      (since, *args)).fetchone()[0] or 0
+    stored = con.execute(f"SELECT COUNT(*) FROM matches WHERE created >= ? AND {cond}", (since, *args)).fetchone()[0]
+    skipped = con.execute(f"SELECT COUNT(*) FROM skipped WHERE reason = ? AND {GAME_ID} > ? AND {cond}",
+                          (CHECKED, cut, *args)).fetchone()[0]
+    with_focus = stored_games(con, focus, since, platform=platform)
     return stored + skipped, with_focus
 
 
-def stored_games(con: sqlite3.Connection, focus: int, since: int, by_tier: bool = False):
-    sql = ("SELECT {} FROM matches m WHERE m.created >= ? AND EXISTS"
+def stored_games(con: sqlite3.Connection, focus: int, since: int, by_tier: bool = False,
+                 platform: str | None = None):
+    cond, args = _server_cond(platform, "m.match_id")
+    sql = ("SELECT {} FROM matches m WHERE m.created >= ? AND " + cond + " AND EXISTS"
            " (SELECT 1 FROM participants p WHERE p.match_id = m.match_id AND p.champ = ?){}")
     if by_tier:
-        return dict(con.execute(sql.format("m.tier, COUNT(*)", " GROUP BY m.tier"), (since, focus)).fetchall())
-    return con.execute(sql.format("COUNT(*)", ""), (since, focus)).fetchone()[0]
+        return dict(con.execute(sql.format("m.tier, COUNT(*)", " GROUP BY m.tier"), (since, *args, focus)).fetchall())
+    return con.execute(sql.format("COUNT(*)", ""), (since, *args, focus)).fetchone()[0]
+
+
+def games_by_server(con: sqlite3.Connection, focus: int, since: int) -> dict:
+    """Stored games with the champion played since `since`, per server ('euw1': n, ...)."""
+    return dict(con.execute(
+        f"SELECT {SERVER.replace('match_id', 'm.match_id')}, COUNT(*) FROM matches m WHERE m.created >= ?"
+        " AND EXISTS (SELECT 1 FROM participants p WHERE p.match_id = m.match_id AND p.champ = ?)"
+        f" GROUP BY {SERVER.replace('match_id', 'm.match_id')}", (since, focus)).fetchall())
 
 
 def _ratio(ys, xs):
@@ -221,9 +245,11 @@ def _ratio(ys, xs):
     return r, math.sqrt(resid / n) / (sx / n) / r
 
 
-def pool_estimate(con: sqlite3.Connection, focus: int, crawl_days: int, now: int | None = None) -> dict:
+def pool_estimate(con: sqlite3.Connection, focus: int, crawl_days: int, now: int | None = None,
+                  platform: str = "euw1") -> dict:
+    """The pool of one server (the home server, whose ladders the meter measures)."""
     now = dbm.now() if now is None else now
-    analyzed, with_focus = analyzed_games(con, focus, now - crawl_days * 86400)
+    analyzed, with_focus = analyzed_games(con, focus, now - crawl_days * 86400, platform=platform)
     players: dict[str, int] = {}
     ladders = 0
     for tier, size in con.execute("SELECT tier, size FROM pool_ladder"):
@@ -261,10 +287,11 @@ def pool_estimate(con: sqlite3.Connection, focus: int, crawl_days: int, now: int
     return out
 
 
-def rank_mix(con: sqlite3.Connection, focus: int, crawl_days: int, now: int | None = None) -> list:
+def rank_mix(con: sqlite3.Connection, focus: int, crawl_days: int, now: int | None = None,
+             platform: str | None = None) -> list:
     """Share of the stored games with the champion (crawl window) per rank group."""
     now = dbm.now() if now is None else now
-    counts = stored_games(con, focus, now - crawl_days * 86400, by_tier=True)
+    counts = stored_games(con, focus, now - crawl_days * 86400, by_tier=True, platform=platform)
     total = sum(counts.values())
     if not total:
         return []
@@ -279,23 +306,24 @@ def _round3(x: float) -> int:
     return int(round(x / step) * step)
 
 
-def pool_lines(con: sqlite3.Connection, focus: int, crawl_days: int) -> list[str]:
+def pool_lines(con: sqlite3.Connection, focus: int, crawl_days: int, platform: str = "euw1") -> list[str]:
     name = CHAMP_NAMES.get(focus, f"champion {focus}")
-    est = pool_estimate(con, focus, crawl_days)
+    server = PLATFORM_LABELS.get(platform, platform.upper())
+    est = pool_estimate(con, focus, crawl_days, platform=platform)
     if est["ready"]:
-        first = (f"Pool status: {est['coverage']:.2%} of the total matches pool have already been analyzed"
+        first = (f"Pool status ({server}): {est['coverage']:.2%} of the total matches pool have already been analyzed"
                  f" ({est['analyzed']:,} of ~{_round3(est['pool']):,} Plat+ ranked games from the last"
                  f" {crawl_days} days, {est['with_focus']:,} of them with {name}; likely"
                  f" {est['cov_low']:.2%} to {est['cov_high']:.2%})")
     else:
-        first = (f"Pool status: still measuring the pool (ladders counted {est['ladders']}/{est['ladders_needed']},"
+        first = (f"Pool status ({server}): still measuring the pool (ladders counted {est['ladders']}/{est['ladders_needed']},"
                  f" players read twice {est['activity']}/{est['activity_needed']}; it only measures when the player"
                  f" checker has time to spare, so the first number takes a day or more). Games analyzed from the"
                  f" last {crawl_days} days: {est['analyzed']:,}, {est['with_focus']:,} of them with {name}.")
     lines = [first]
-    mix = rank_mix(con, focus, crawl_days)
+    mix = rank_mix(con, focus, crawl_days, platform=platform)
     if mix:
-        line = f"  {name} games by rank: " + ", ".join(f"{label} {s:.0%}" for label, s in mix)
+        line = f"  {name} games by rank ({server}): " + ", ".join(f"{label} {s:.0%}" for label, s in mix)
         if est["ready"]:
             total = sum(g["games"] for g in est["groups"].values())
             line += " | all Plat+ games: " + ", ".join(
