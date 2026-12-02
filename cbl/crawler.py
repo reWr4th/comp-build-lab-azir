@@ -25,7 +25,7 @@ import traceback
 from pathlib import Path
 
 from . import db as dbm
-from . import pool
+from . import pool, storage
 from .config import (APEX_TIERS, DIVISION_TIERS, DIVISIONS, PLATFORM_LABELS, RANKED_SOLO_QUEUE,
                      REGION_OF, Settings, platform_of)
 from .parse import PARSER_VERSION, SkipMatch, check_match, parse
@@ -233,7 +233,8 @@ class Crawler:
         for mid in ids:
             known = self.con.execute(
                 "SELECT 1 FROM matches WHERE match_id=? UNION ALL SELECT 1 FROM skipped WHERE match_id=?"
-                " UNION ALL SELECT 1 FROM pending WHERE match_id=?", (mid, mid, mid)).fetchone()
+                " UNION ALL SELECT 1 FROM pending WHERE match_id=? UNION ALL SELECT 1 FROM pruned WHERE match_id=?",
+                (mid, mid, mid, mid)).fetchone()
             if not known:
                 self.con.execute("INSERT OR IGNORE INTO pending(match_id, tier, added, source)"
                                  " VALUES (?,?,?,?)", (mid, tier, dbm.now(), puuid))
@@ -347,7 +348,7 @@ class Crawler:
                 if time.time() - last_log > 30:
                     last_log = time.time()
                     mark_key_working(self.con)
-                    self.con.commit()
+                    storage.mark_alive(self.con)
                     c = dbm.counts(self.con)
                     rate = self.stored / max(1e-9, (time.time() - start) / 3600)
                     self.log(f"[{time.strftime('%H:%M:%S')}] stored {self.stored} new "
@@ -360,6 +361,7 @@ class Crawler:
             sys.exit(2)
         finally:
             self.con.commit()
+            storage.mark_stopped(self.con)
         c = dbm.counts(self.con)
         self.log(f"Done: {c['matches']} matches in the database. Next: python -m cbl build")
 
@@ -395,6 +397,7 @@ FAST_REVISIT_S = 12 * 3600    # players with >= 50% games with the champion: re-
 FAST_REVISIT_RATE = 0.5
 SCREEN_VERSION = "3"          # bump to re-check players screened by an older rule
 POOL_LOG_S = 15 * 60          # print the pool status (cbl/pool.py) every 15 minutes
+PRUNE_EVERY_S = 6 * 3600      # remove games of old patches (KEEP_PATCHES) this often
 
 
 def weighted_tier_order(rng: random.Random) -> list[str]:
@@ -637,7 +640,8 @@ class FocusCrawler(Crawler):
         for mid in ids:
             known = self.con.execute(
                 "SELECT 1 FROM matches WHERE match_id=? UNION ALL SELECT 1 FROM skipped WHERE match_id=?"
-                " UNION ALL SELECT 1 FROM pending WHERE match_id=?", (mid, mid, mid)).fetchone()
+                " UNION ALL SELECT 1 FROM pending WHERE match_id=? UNION ALL SELECT 1 FROM pruned WHERE match_id=?",
+                (mid, mid, mid, mid)).fetchone()
             if not known:
                 self.con.execute("INSERT OR IGNORE INTO pending(match_id, tier, added, source)"
                                  " VALUES (?,?,?,?)", (mid, tier, dbm.now(), source))
@@ -960,6 +964,8 @@ def run_world(crawlers: list, hours: float | None = None, max_matches: int | Non
         + " (Ctrl+C to stop; it resumes where it left off).")
     con = first.con              # this thread's connection (the work loops open their own)
     first._upgrade()
+    storage.mark_alive(con)
+    storage.auto_prune(con, first.settings, log)
     stop = threading.Event()
     world = {"clients": [x for c in crawlers for x in (c.client, *c.screener_clients.values())],
              "refused": set(), "servers": len(platforms)}
@@ -978,6 +984,7 @@ def run_world(crawlers: list, hours: float | None = None, max_matches: int | Non
         t.start()
     last_block = 0.0
     last_total = time.time()
+    last_alive = last_prune = time.time()
     hist: list = []
     error = None
     try:
@@ -991,6 +998,17 @@ def run_world(crawlers: list, hours: float | None = None, max_matches: int | Non
             if max_matches and sum(c.stored for c in crawlers) >= max_matches:
                 log("Match limit reached.")
                 break
+            if time.time() - last_alive >= 30:
+                last_alive = time.time()
+                try:
+                    storage.mark_alive(con)      # tells `python -m cbl prune` the crawler runs
+                    if time.time() - last_prune >= PRUNE_EVERY_S:
+                        last_prune = time.time()
+                        storage.auto_prune(con, first.settings, log)
+                except Exception as err:   # housekeeping must never stop the crawler
+                    _rollback(con)
+                    if not _busy(err):
+                        report_error(log, first.error_log, "cleanup", err)
             if len(crawlers) > 1 and time.time() - last_total >= 60:
                 last_total = time.time()
                 try:
@@ -1021,6 +1039,7 @@ def run_world(crawlers: list, hours: float | None = None, max_matches: int | Non
         deadline = time.time() + 5
         for t in workers + checkers:
             t.join(timeout=max(0.0, deadline - time.time()))
+        storage.mark_stopped(con)
     if error:
         log(f"\n{error}")
         sys.exit(2)

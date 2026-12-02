@@ -199,6 +199,32 @@ What it can't prevent is something switching the PC off. Before you go to bed:
 In the morning, if the status lines are still coming, it ran all night. Stop it with
 **Ctrl+C**. If you see `unexpected error` lines, the details are in `data/crawler_errors.log`.
 
+### Disk space
+
+A game takes about 5 KB in the database, plus about 3 KB of build tables while it's in the
+two patches the build uses: 60,000 games are roughly 0.5 GB. The rest of a big database is
+mostly bookkeeping (players found and checked, games checked without Azir) and space that
+SQLite keeps after rows are deleted. `python -m cbl status` shows the size and roughly what
+takes it.
+
+The build only uses the newest patches, so the crawler removes games of older patches on
+its own: it keeps the 3 newest (the 2 the build uses, plus one for `build --patches 3` on
+patch day; with a patch every two weeks, the 28 days the crawler searches stay inside those
+3). A removed
+game leaves only its ID, so it's never downloaded again, and the pool status still counts
+it. Set `KEEP_PATCHES` in `.env` to keep more, or `0` to keep everything.
+
+SQLite reuses the space of removed games instead of shrinking the file, so the file stops
+growing but doesn't get smaller. To make it smaller, stop the crawler and run:
+
+```
+python -m cbl prune
+```
+
+It removes the old patches right away (`--keep 2` keeps only the two the build uses), clears
+IDs of checked games older than the crawl window, and rewrites the file without the empty
+space. That takes a minute or two and needs some free disk space while it runs.
+
 ## Build the stats and open the app
 
 ```
@@ -224,7 +250,8 @@ choose the 5 enemies and press **Optimize my build and runes for this game**.
 | Command | What it does |
 |---|---|
 | `python -m cbl crawl` | Collect Plat+ ranked games with Azir on every server (`--hours 8`, `--max-matches 5000`) |
-| `python -m cbl status` | Games stored, games with Azir per role and per server, Azir players found, pool status |
+| `python -m cbl status` | Games stored, games with Azir per role and per server, Azir players found, pool status, disk space |
+| `python -m cbl prune` | Remove games of old patches now and shrink the database file (`--keep 3`; stop the crawler first) |
 | `python -m cbl build` | Train the model and compute the Azir stats (`--patches 2`, `--min-games 150`) |
 | `python -m cbl serve` | Start the app (`--lan` for your phone, `--port 8000`) |
 | `python -m cbl demo` | Create made-up Azir games to try the interface |
@@ -239,6 +266,7 @@ Tests: `python -m unittest discover -s tests -t .`
 | `FOCUS_CHAMPION` | 268 (Azir) | Champion id to collect games for; `0` = all games, like the original |
 | `CRAWL_DAYS` | 28 | Only collect games from the last N days (about 2 patches) |
 | `STATS_PATCHES` | 2 | Build stats from the N most recent patches |
+| `KEEP_PATCHES` | 3 | The crawler removes games of older patches to save space (`0` = keep everything; never fewer than `STATS_PATCHES`) |
 | `MIN_GAMES` | 150 | Games needed before a role gets stats |
 | `PLATFORMS` | all | Servers to crawl: `all`, or names like `EUW, KR, NA` or regions like `europe, asia` |
 | `PLATFORM` | `euw1` | Home server: the one the pool status measures |

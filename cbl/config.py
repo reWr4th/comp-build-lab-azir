@@ -116,6 +116,7 @@ class Settings:
     recrawl_hours: int = 48        # re-check a player's match list after N hours
     ladder_pages: int = 60         # max ladder pages per tier/division
     stats_patches: int = 2         # build stats from the N most recent patches
+    keep_patches: int = 3          # the crawler removes games of older patches (0 = keep all)
     min_games: int = 150           # min games for a champion-role to get a stats file
     live_insecure: bool = False    # skip cert check for the local game client (127.0.0.1 only)
     keep_awake: bool = True        # Windows: keep the PC from sleeping while the crawler runs
@@ -137,6 +138,7 @@ class Settings:
             recrawl_hours=_int("RECRAWL_HOURS", 48),
             ladder_pages=_int("LADDER_PAGES", 60),
             stats_patches=_int("STATS_PATCHES", 2),
+            keep_patches=_int("KEEP_PATCHES", 3),
             min_games=_int("MIN_GAMES", 150),
             live_insecure=os.environ.get("LIVE_INSECURE_LOCALHOST", "0").strip() == "1",
             keep_awake=os.environ.get("KEEP_AWAKE", "1").strip() != "0",

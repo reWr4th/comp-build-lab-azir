@@ -107,6 +107,13 @@ CREATE TABLE IF NOT EXISTS participants (
 );
 CREATE INDEX IF NOT EXISTS participants_champ ON participants(champ, role);
 
+-- Games of old patches removed to save space (cbl/storage.py): their ID, date, rank and
+-- whether they had the focus champion, so they are never downloaded again and the pool
+-- status still counts them.
+CREATE TABLE IF NOT EXISTS pruned (
+    match_id TEXT PRIMARY KEY, created INTEGER, tier TEXT, focus INTEGER DEFAULT 0
+) WITHOUT ROWID;
+
 -- The "derived" table is created by the build step (cbl/build.py).
 """
 
@@ -144,6 +151,9 @@ def connect(path: Path, timeout: float = 60) -> sqlite3.Connection:
     con = sqlite3.connect(str(path), timeout=timeout)
     con.execute("PRAGMA journal_mode=WAL")
     con.execute("PRAGMA synchronous=NORMAL")
+    # The write-ahead file is reused, not shrunk, after its changes are merged into the
+    # database: without a limit it stays as big as it ever got.
+    con.execute("PRAGMA journal_size_limit=67108864")
     con.executescript(SCHEMA)
     _migrate(con)
     con.execute("INSERT OR IGNORE INTO meta(key, value) VALUES ('schema', ?)", (str(SCHEMA_VERSION),))

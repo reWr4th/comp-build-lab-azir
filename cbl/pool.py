@@ -206,11 +206,14 @@ def analyzed_games(con: sqlite3.Connection, focus: int, since: int, platform: st
     """(games downloaded and checked, of which with the champion) among games played since
     `since` (on one server). Skipped games keep no date, but match IDs grow with time on
     each server, so the newest stored game older than `since` marks where the window starts
-    among skipped IDs too."""
+    among skipped IDs too. Games of old patches removed to save space (table `pruned`) still
+    count."""
     cond, args = _server_cond(platform)
-    cut = con.execute(f"SELECT MAX({GAME_ID}) FROM matches WHERE created < ? AND {cond}",
-                      (since, *args)).fetchone()[0] or 0
-    stored = con.execute(f"SELECT COUNT(*) FROM matches WHERE created >= ? AND {cond}", (since, *args)).fetchone()[0]
+    cut = con.execute(f"SELECT MAX({GAME_ID}) FROM (SELECT match_id, created FROM matches"
+                      " UNION ALL SELECT match_id, created FROM pruned)"
+                      f" WHERE created < ? AND {cond}", (since, *args)).fetchone()[0] or 0
+    stored = sum(con.execute(f"SELECT COUNT(*) FROM {t} WHERE created >= ? AND {cond}",
+                             (since, *args)).fetchone()[0] for t in ("matches", "pruned"))
     skipped = con.execute(f"SELECT COUNT(*) FROM skipped WHERE reason = ? AND {GAME_ID} > ? AND {cond}",
                           (CHECKED, cut, *args)).fetchone()[0]
     with_focus = stored_games(con, focus, since, platform=platform)
@@ -219,20 +222,30 @@ def analyzed_games(con: sqlite3.Connection, focus: int, since: int, platform: st
 
 def stored_games(con: sqlite3.Connection, focus: int, since: int, by_tier: bool = False,
                  platform: str | None = None):
+    """Games with the champion played since `since`: stored, or removed with an old patch."""
     cond, args = _server_cond(platform, "m.match_id")
     sql = ("SELECT {} FROM matches m WHERE m.created >= ? AND " + cond + " AND EXISTS"
            " (SELECT 1 FROM participants p WHERE p.match_id = m.match_id AND p.champ = ?){}")
+    old = "SELECT {} FROM pruned m WHERE m.created >= ? AND " + cond + " AND m.focus = ?{}"
     if by_tier:
-        return dict(con.execute(sql.format("m.tier, COUNT(*)", " GROUP BY m.tier"), (since, *args, focus)).fetchall())
-    return con.execute(sql.format("COUNT(*)", ""), (since, *args, focus)).fetchone()[0]
+        out: dict = {}
+        for q in (sql, old):
+            for tier, n in con.execute(q.format("m.tier, COUNT(*)", " GROUP BY m.tier"), (since, *args, focus)):
+                out[tier] = out.get(tier, 0) + n
+        return out
+    return sum(con.execute(q.format("COUNT(*)", ""), (since, *args, focus)).fetchone()[0] for q in (sql, old))
 
 
 def games_by_server(con: sqlite3.Connection, focus: int, since: int) -> dict:
-    """Stored games with the champion played since `since`, per server ('euw1': n, ...)."""
-    return dict(con.execute(
-        f"SELECT {SERVER.replace('match_id', 'm.match_id')}, COUNT(*) FROM matches m WHERE m.created >= ?"
-        " AND EXISTS (SELECT 1 FROM participants p WHERE p.match_id = m.match_id AND p.champ = ?)"
-        f" GROUP BY {SERVER.replace('match_id', 'm.match_id')}", (since, focus)).fetchall())
+    """Games with the champion played since `since`, per server ('euw1': n, ...)."""
+    server = SERVER.replace("match_id", "m.match_id")
+    out: dict = {}
+    for q in (f"SELECT {server}, COUNT(*) FROM matches m WHERE m.created >= ? AND EXISTS"
+              " (SELECT 1 FROM participants p WHERE p.match_id = m.match_id AND p.champ = ?) GROUP BY 1",
+              f"SELECT {server}, COUNT(*) FROM pruned m WHERE m.created >= ? AND m.focus = ? GROUP BY 1"):
+        for srv, n in con.execute(q, (since, focus)):
+            out[srv] = out.get(srv, 0) + n
+    return out
 
 
 def _ratio(ys, xs):

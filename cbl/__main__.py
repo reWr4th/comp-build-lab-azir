@@ -4,7 +4,8 @@
            (needs RIOT_API_KEY in .env; PLATFORMS=euw1,kr,... picks the servers)
   build    train the win-probability model and compute the stats files
   serve    start the app in your browser (add --lan to open it on your phone)
-  status   show what is in the database
+  status   show what is in the database and how much space it takes
+  prune    remove games of old patches and shrink the database file
   demo     create made-up games so you can try the interface right away
 """
 from __future__ import annotations
@@ -61,6 +62,8 @@ def cmd_crawl(args, settings: Settings) -> None:
                 for region, here in regions_of(platforms)]
             run_world(crawlers, hours=args.hours, max_matches=args.max_matches)
         else:
+            from .storage import auto_prune
+            auto_prune(con, settings, print)
             client = RiotClient(settings.api_key, settings.platform, REGION_OF.get(settings.platform, settings.region))
             crawler = Crawler(client, con, settings)
             crawler.error_log = paths.base / "crawler_errors.log"
@@ -109,6 +112,9 @@ def cmd_status(args, settings: Settings) -> None:
     print(f"Matches queued:   {c['pending']}   (skipped: {c['skipped']})")
     print(f"Players known:    {c['players']}   (match lists checked: {c['players_crawled']})")
     print(f"Ladder pages:     {c['ladder_pages']}")
+    from .storage import report
+    for line in report(con, paths.db):
+        print(line)
     print("Matches per patch:")
     for patch, n in con.execute("SELECT patch, COUNT(*) FROM matches GROUP BY patch ORDER BY created DESC"):
         print(f"  {patch:>8}: {n}")
@@ -173,6 +179,46 @@ def cmd_demo(args, settings: Settings) -> None:
     print("Demo data ready. Start it with: python -m cbl serve --demo")
 
 
+def cmd_prune(args, settings: Settings) -> None:
+    from . import storage
+    paths = Paths.for_mode(False)
+    if not paths.db.exists():
+        print("No database yet. Start with: python -m cbl crawl")
+        return
+    if args.keep is not None and args.keep < 1:
+        sys.exit("--keep must be at least 1.")
+    con = dbm.connect(paths.db)
+    keep = args.keep or storage.keep_count(settings) or max(3, settings.stats_patches)
+    before = sum(storage.file_sizes(paths.db))
+    have = storage.patches(con)
+    old = storage.old_patches(con, keep)
+    if keep < settings.stats_patches:
+        print(f"Note: the build uses the {settings.stats_patches} newest patches (STATS_PATCHES); "
+              f"with {keep} kept it will only have {keep}.")
+    if old:
+        n = storage.remove_patches(con, old, settings.focus_champ)
+        print(f"Removed {n:,} games of patch {', '.join(old)} (kept: {', '.join(have[-keep:])}).")
+    else:
+        print(f"No old patches to remove: the database has {len(have)} ({', '.join(have) or 'none'}),"
+              f" and the {keep} newest are kept.")
+    tidy = storage.tidy(con, settings.crawl_days)
+    if tidy:
+        print(f"Removed {tidy:,} IDs of checked games older than the {settings.crawl_days}-day crawl window.")
+    running = storage.crawler_running(con)
+    con.close()
+    if running:
+        print("The crawler is running, so the file can't be made smaller now (the freed space is reused"
+              " by new games, so it won't grow for a while). To shrink it, stop the crawler and run"
+              " python -m cbl prune again.")
+        return
+    print("Making the database file smaller (this can take a minute)...")
+    why = storage.compact(paths.db)
+    if why:
+        print(f"Couldn't make the file smaller: {why}.")
+    else:
+        print(f"Database: {storage.mb(before)} -> {storage.mb(sum(storage.file_sizes(paths.db)))}.")
+
+
 def main(argv=None) -> None:
     parser = argparse.ArgumentParser(prog="python -m cbl", description="Comp Build Lab")
     sub = parser.add_subparsers(dest="command", required=True)
@@ -194,6 +240,10 @@ def main(argv=None) -> None:
     p.add_argument("--demo", action="store_true", help="use the made-up demo data")
     p.add_argument("--no-browser", action="store_true", help="don't open the browser")
     p.set_defaults(func=cmd_serve)
+
+    p = sub.add_parser("prune", help="remove games of old patches and shrink the database file")
+    p.add_argument("--keep", type=int, help="number of newest patches to keep (default: KEEP_PATCHES, 3)")
+    p.set_defaults(func=cmd_prune)
 
     p = sub.add_parser("status", help="show what is in the database")
     p.add_argument("--demo", action="store_true")

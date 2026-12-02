@@ -252,6 +252,17 @@ crawler  ──►  SQLite (data/cbl.db)  ──►  build  ──►  data/stat
   Resumable; honours Riot's rate-limit headers and `Retry-After`; re-downloads answers that
   arrive cut off, waits out lost connections, and logs (rather than stops on) anything
   unexpected in `data/crawler_errors.log`.
+  Storage (`cbl/storage.py`): a game is ~5 KB (compressed int32 blobs + 10 participant
+  rows), ~3 KB more in the build tables while it's in the build's patches. The build reads
+  only the `STATS_PATCHES` newest patches, so the crawler deletes games of patches older
+  than the `KEEP_PATCHES` (3) newest at the start and every 6 hours. A deleted game leaves a
+  row in `pruned` (ID, date, rank, had-the-champion), which the queue checks and the pool
+  status count, so nothing is downloaded twice and coverage figures don't drop; IDs of
+  checked games older than the crawl window are cut per server by game ID. Deleting doesn't
+  shrink an SQLite file (freed pages are reused), so `python -m cbl prune` also runs VACUUM
+  and empties the write-ahead file, only when the crawler's heartbeat (`meta.crawler_alive`)
+  says it isn't running. `journal_size_limit` keeps the write-ahead file from staying at
+  its largest size.
 - **Build** (`python -m cbl build`): trains the WP model, derives the decision records,
   computes the stats files. Re-run any time; it never needs the Riot API.
 - **Server** (`python -m cbl serve`): Python standard library only, serves the web UI and
