@@ -252,10 +252,17 @@ crawler  ──►  SQLite (data/cbl.db)  ──►  build  ──►  data/stat
   Resumable; honours Riot's rate-limit headers and `Retry-After`; re-downloads answers that
   arrive cut off, waits out lost connections, and logs (rather than stops on) anything
   unexpected in `data/crawler_errors.log`.
+  Role: only games with Azir in `FOCUS_ROLE` (mid) are kept. Match lists can't be
+  filtered by champion or role, so the match summary is downloaded and, if Azir is in
+  another role, the game is skipped (`focus champion in another role`) before its
+  timeline: 1 request instead of 2, and no hit for the player it came from, so players
+  who play Azir elsewhere are dropped by the hit-rate rule. The pool status counts such
+  games as analyzed, not as Azir mid games.
   Storage (`cbl/storage.py`): a game is ~5 KB (compressed int32 blobs + 10 participant
   rows), ~3 KB more in the build tables while it's in the build's patches. The build reads
   only the `STATS_PATCHES` newest patches, so the crawler deletes games of patches older
-  than the `KEEP_PATCHES` (3) newest at the start and every 6 hours. A deleted game leaves a
+  than the `KEEP_PATCHES` (3) newest, and games without Azir in `FOCUS_ROLE`, at the start
+  and every 6 hours. A deleted game leaves a
   row in `pruned` (ID, date, rank, had-the-champion), which the queue checks and the pool
   status count, so nothing is downloaded twice and coverage figures don't drop; IDs of
   checked games older than the crawl window are cut per server by game ID. Deleting doesn't

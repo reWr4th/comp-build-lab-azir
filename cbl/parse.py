@@ -41,7 +41,8 @@ def check_match(match: dict) -> None:
         raise SkipMatch("not complete")
 
 
-def _role(p: dict) -> str:
+def role_of(p: dict) -> str:
+    """A participant's role (TOP, JUNGLE, MIDDLE, BOTTOM, UTILITY), or '' if Riot gives none."""
     for key in ("teamPosition", "individualPosition"):
         val = (p.get(key) or "").upper()
         if val in ROLES:
@@ -83,7 +84,7 @@ def parse(match: dict, timeline: dict) -> dict:
         pstyle, sstyle, perks, shards = _perks(p)
         s1, s2 = int(p.get("summoner1Id", 0)), int(p.get("summoner2Id", 0))
         participants.append({
-            "pid": pid, "team": team, "champ": int(p["championId"]), "role": _role(p),
+            "pid": pid, "team": team, "champ": int(p["championId"]), "role": role_of(p),
             "win": win, "spells": ",".join(str(x) for x in sorted((s1, s2))),
             "pstyle": pstyle, "sstyle": sstyle, "perks": perks, "shards": shards,
             "kills": int(p.get("kills", 0)), "deaths": int(p.get("deaths", 0)),

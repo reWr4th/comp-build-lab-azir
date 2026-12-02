@@ -1,10 +1,11 @@
 """Keeping the database small.
 
 Only the newest patches are used (the build reads the 2 newest), so games of older patches
-are removed: by the crawler on its own (KEEP_PATCHES, default 3), and by `python -m cbl
-prune`, which also gives the freed space back to the disk. A removed game leaves a small
-record in `pruned` (its ID, date, rank and whether it had the focus champion), so the
-crawler never downloads it again and the pool status still counts it.
+are removed, and so are games without the champion in the focus role (FOCUS_ROLE, mid):
+by the crawler on its own, and by `python -m cbl prune`, which also gives the freed space
+back to the disk. A removed game leaves a small record in `pruned` (its ID, date, rank and
+whether it counted as a game with the champion in the focus role), so the crawler never
+downloads it again and the pool status still counts it.
 
 SQLite doesn't shrink its file when rows are deleted: the space is reused by new games, so
 the file stops growing, but only a VACUUM (in `prune`, with the crawler stopped) makes it
@@ -17,7 +18,8 @@ import time
 from pathlib import Path
 
 from . import db as dbm
-from .config import Settings, patch_key
+from . import pool
+from .config import ROLE_LABELS, Settings, patch_key
 
 ALIVE_KEY = "crawler_alive"
 ALIVE_S = 120                  # a crawler that wrote its heartbeat this recently is running
@@ -69,8 +71,23 @@ def _table_exists(con: sqlite3.Connection, name: str) -> bool:
     return con.execute("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?", (name,)).fetchone() is not None
 
 
-def remove_patches(con: sqlite3.Connection, old: list[str], focus: int) -> int:
-    """Remove the games of `old` patches; a record of each stays in `pruned`."""
+def _remove(con: sqlite3.Connection, ids: list[str], focus: int, role: str, derived: bool) -> int:
+    """Remove these games (one transaction); a record of each stays in `pruned`."""
+    q = ",".join("?" * len(ids))
+    has, hargs = pool.has_focus("m", focus, role)
+    con.execute("INSERT OR REPLACE INTO pruned(match_id, created, tier, focus)"
+                f" SELECT m.match_id, m.created, m.tier, CASE WHEN {has} THEN ? ELSE 0 END"
+                f" FROM matches m WHERE m.match_id IN ({q})", (*hargs, focus, *ids))
+    con.execute(f"DELETE FROM participants WHERE match_id IN ({q})", ids)
+    if derived:
+        con.execute(f"DELETE FROM derived WHERE match_id IN ({q})", ids)
+    con.execute(f"DELETE FROM matches WHERE match_id IN ({q})", ids)
+    con.commit()
+    return len(ids)
+
+
+def remove_patches(con: sqlite3.Connection, old: list[str], focus: int, role: str = "") -> int:
+    """Remove the games of `old` patches."""
     derived = _table_exists(con, "derived")
     total = 0
     for patch in old:
@@ -78,19 +95,31 @@ def remove_patches(con: sqlite3.Connection, old: list[str], focus: int) -> int:
             ids = [r[0] for r in con.execute("SELECT match_id FROM matches WHERE patch = ? LIMIT ?", (patch, CHUNK))]
             if not ids:
                 break
-            q = ",".join("?" * len(ids))
-            con.execute(
-                "INSERT OR REPLACE INTO pruned(match_id, created, tier, focus)"
-                " SELECT m.match_id, m.created, m.tier, CASE WHEN EXISTS (SELECT 1 FROM participants p"
-                "  WHERE p.match_id = m.match_id AND p.champ = ?) THEN ? ELSE 0 END"
-                f" FROM matches m WHERE m.match_id IN ({q})", (focus, focus, *ids))
-            con.execute(f"DELETE FROM participants WHERE match_id IN ({q})", ids)
-            if derived:
-                con.execute(f"DELETE FROM derived WHERE match_id IN ({q})", ids)
-            con.execute(f"DELETE FROM matches WHERE match_id IN ({q})", ids)
-            con.commit()
-            total += len(ids)
+            total += _remove(con, ids, focus, role, derived)
     return total
+
+
+def remove_other_roles(con: sqlite3.Connection, focus: int, role: str) -> tuple[int, int]:
+    """Remove the games without the champion in `role` (e.g. Azir top, or games without Azir
+    brought from the original version). Returns (removed, of which with it in another role)."""
+    if not focus or not role:
+        return 0, 0
+    has, hargs = pool.has_focus("m", focus, role)
+    anywhere, aargs = pool.has_focus("m", focus)
+    ids = [r[0] for r in con.execute(f"SELECT m.match_id FROM matches m WHERE NOT {has}", hargs)]
+    other = con.execute(f"SELECT COUNT(*) FROM matches m WHERE NOT {has} AND {anywhere}",
+                        (*hargs, *aargs)).fetchone()[0]
+    derived = _table_exists(con, "derived")
+    for i in range(0, len(ids), CHUNK):
+        _remove(con, ids[i:i + CHUNK], focus, role, derived)
+    return len(ids), other
+
+
+def role_note(focus: int, role: str, removed: int, other: int) -> str:
+    name = pool.CHAMP_NAMES.get(focus, f"champion {focus}")
+    why = ([f"{other:,} with {name} in another role"] if other else []) + \
+          ([f"{removed - other:,} without {name}"] if removed > other else [])
+    return f"Removed {removed:,} games without {name} in {ROLE_LABELS[role].lower()} ({', '.join(why)})"
 
 
 def tidy(con: sqlite3.Connection, crawl_days: int) -> int:
@@ -114,16 +143,21 @@ def tidy(con: sqlite3.Connection, crawl_days: int) -> int:
 
 def auto_prune(con: sqlite3.Connection, settings: Settings, log) -> int:
     """What the crawler does on its own (at the start and every few hours)."""
+    total = 0
+    focus, role = settings.focus_champ, settings.focus_role
+    removed, other = remove_other_roles(con, focus, role)
+    if removed:
+        log(role_note(focus, role, removed, other) + " (FOCUS_ROLE in .env).")
+        total += removed
     keep = keep_count(settings)
-    if not keep:
-        return 0
-    old = old_patches(con, keep)
-    n = remove_patches(con, old, settings.focus_champ) if old else 0
+    old = old_patches(con, keep) if keep else []
+    n = remove_patches(con, old, focus, role) if old else 0
     if n:
         log(f"Removed {n:,} games of patch {', '.join(old)} to save space (only the {keep} newest"
             f" patches are kept: KEEP_PATCHES in .env).")
+        total += n
     tidy(con, settings.crawl_days)
-    return n
+    return total
 
 
 def file_sizes(path: Path) -> tuple[int, int]:
@@ -176,5 +210,6 @@ def report(con: sqlite3.Connection, path: Path) -> list[str]:
              f" build tables {mb(build)}"]
     removed = count("pruned")
     if removed:
-        lines.append(f"  {removed:,} games of old patches removed (only their IDs are kept)")
+        lines.append(f"  {removed:,} games removed (old patches, or without the champion in its role;"
+                     " only their IDs are kept)")
     return lines

@@ -5,7 +5,7 @@
   build    train the win-probability model and compute the stats files
   serve    start the app in your browser (add --lan to open it on your phone)
   status   show what is in the database and how much space it takes
-  prune    remove games of old patches and shrink the database file
+  prune    remove games of old patches and without Azir in mid, and shrink the database file
   demo     create made-up games so you can try the interface right away
 """
 from __future__ import annotations
@@ -37,6 +37,8 @@ def cmd_crawl(args, settings: Settings) -> None:
     platforms = settings.platforms or [settings.platform]
     if settings.unknown_platforms:
         print(f"Not servers, left out of PLATFORMS: {', '.join(settings.unknown_platforms)}")
+    if settings.unknown_role:
+        print(f"FOCUS_ROLE={settings.unknown_role} in .env isn't a role (mid, top, jungle, bot, support, all); using mid.")
     if not platforms:
         sys.exit("PLATFORMS in .env names no known server (for example: PLATFORMS=all or PLATFORMS=euw1,kr,na1).")
     try:
@@ -190,13 +192,21 @@ def cmd_prune(args, settings: Settings) -> None:
     con = dbm.connect(paths.db)
     keep = args.keep or storage.keep_count(settings) or max(3, settings.stats_patches)
     before = sum(storage.file_sizes(paths.db))
+    focus, role = settings.focus_champ, settings.focus_role
+    if settings.unknown_role:
+        print(f"FOCUS_ROLE={settings.unknown_role} in .env isn't a role (mid, top, jungle, bot, support, all); using mid.")
+    if focus and role:
+        removed, other = storage.remove_other_roles(con, focus, role)
+        print(storage.role_note(focus, role, removed, other) + "." if removed
+              else f"Every game has {storage.pool.CHAMP_NAMES.get(focus, f'champion {focus}')} in"
+                   f" {storage.ROLE_LABELS[role].lower()}: nothing to remove for FOCUS_ROLE.")
     have = storage.patches(con)
     old = storage.old_patches(con, keep)
     if keep < settings.stats_patches:
         print(f"Note: the build uses the {settings.stats_patches} newest patches (STATS_PATCHES); "
               f"with {keep} kept it will only have {keep}.")
     if old:
-        n = storage.remove_patches(con, old, settings.focus_champ)
+        n = storage.remove_patches(con, old, focus, role)
         print(f"Removed {n:,} games of patch {', '.join(old)} (kept: {', '.join(have[-keep:])}).")
     else:
         print(f"No old patches to remove: the database has {len(have)} ({', '.join(have) or 'none'}),"
@@ -241,7 +251,7 @@ def main(argv=None) -> None:
     p.add_argument("--no-browser", action="store_true", help="don't open the browser")
     p.set_defaults(func=cmd_serve)
 
-    p = sub.add_parser("prune", help="remove games of old patches and shrink the database file")
+    p = sub.add_parser("prune", help="remove games of old patches and of other roles, and shrink the database file")
     p.add_argument("--keep", type=int, help="number of newest patches to keep (default: KEEP_PATCHES, 3)")
     p.set_defaults(func=cmd_prune)
 

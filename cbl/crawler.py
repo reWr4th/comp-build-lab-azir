@@ -27,8 +27,8 @@ from pathlib import Path
 from . import db as dbm
 from . import pool, storage
 from .config import (APEX_TIERS, DIVISION_TIERS, DIVISIONS, PLATFORM_LABELS, RANKED_SOLO_QUEUE,
-                     REGION_OF, Settings, platform_of)
-from .parse import PARSER_VERSION, SkipMatch, check_match, parse
+                     REGION_OF, ROLE_LABELS, Settings, platform_of)
+from .parse import PARSER_VERSION, SkipMatch, check_match, parse, role_of
 from .riot import RiotClient, RiotHTTPError, RiotKeyError, say
 
 PENDING_TARGET = 150   # keep about this many match IDs queued
@@ -123,6 +123,7 @@ class Crawler:
         self.rng = rng or random.Random()
         self.stored = 0
         self.skipped = 0
+        self.reject_reason = pool.CHECKED    # set by _accept: why the last match was turned down
         self.error_log: Path | None = None   # where report_error writes the details
         # the server whose ladders this crawler reads (euw1, kr, ...)
         self.platform = platform or getattr(client, "platform", None) or settings.platform
@@ -282,7 +283,7 @@ class Crawler:
         # include long rate-limit waits), or the player checker can't write.
         self.con.commit()
         if not accepted:
-            return self._skip(match_id, "no focus champion")
+            return self._skip(match_id, self.reject_reason)
         timeline = self.client.timeline(match_id)
         if not timeline:
             return self._skip(match_id, "no timeline")
@@ -517,6 +518,8 @@ class FocusCrawler(Crawler):
         if db_path is None:
             raise ValueError("FocusCrawler needs db_path (each thread opens its own connection)")
         self.focus = settings.focus_champ
+        self.role = settings.focus_role          # MIDDLE: only games with the champion in mid
+        self.scout_role = self.role or FOCUS_ROLE
         self.platforms = platforms
         self.region = REGION_OF.get(platforms[0], settings.region)
         self.prefixes = [p.upper() for p in platforms]          # match IDs start with the server
@@ -541,7 +544,15 @@ class FocusCrawler(Crawler):
         self._rate_hist: list[tuple[float, int]] = []
 
     def pool_lines(self) -> list[str]:
-        return pool.pool_lines(self.con, self.focus, self.settings.crawl_days, platform=self.settings.platform)
+        return pool.pool_lines(self.con, self.focus, self.settings.crawl_days, platform=self.settings.platform,
+                               role=self.role)
+
+    def _focus_total(self, where: str = "1", args: tuple = ()) -> int:
+        """Stored games with the champion (in the focus role)."""
+        role = " AND role = ?" if self.role else ""
+        return self.con.execute(
+            f"SELECT COUNT(DISTINCT match_id) FROM participants WHERE champ = ?{role} AND {where}",
+            (self.focus, *((self.role,) if self.role else ()), *args)).fetchone()[0]
 
     # -- this region's rows ----------------------------------------------------------------
     def _servers(self) -> tuple[str, list]:
@@ -560,11 +571,15 @@ class FocusCrawler(Crawler):
     # -- hooks ---------------------------------------------------------------------------
     def _accept(self, match: dict, source: str | None) -> bool:
         parts = (match.get("info") or {}).get("participants") or []
-        has = any(int(p.get("championId", 0)) == self.focus for p in parts)
+        mine = [p for p in parts if int(p.get("championId", 0)) == self.focus]
+        # Only games with the champion in the focus role count (Riot's match lists can't be
+        # filtered, so this is decided here, before the timeline is downloaded).
+        has = any(not self.role or role_of(p) == self.role for p in mine)
+        self.reject_reason = pool.OTHER_ROLE if mine and not has else pool.CHECKED
         server = platform_of((match.get("metadata") or {}).get("matchId")) or self.platform
         # Mid laners of this (Plat+) game: likely players of a mid champion, checked first.
         mids = [(p["puuid"], UNVERIFIED, server) for p in parts
-                if p.get("puuid") and (p.get("teamPosition") or "").upper() == FOCUS_ROLE
+                if p.get("puuid") and (p.get("teamPosition") or "").upper() == self.scout_role
                 and int(p.get("championId", 0)) != self.focus]
         if mids:
             self.con.executemany(
@@ -822,9 +837,7 @@ class FocusCrawler(Crawler):
         checked = self.con.execute(f"SELECT COUNT(*) FROM players WHERE {servers} AND screened = 1",
                                    sargs).fetchone()[0]
         here, hargs = self._matches_here()
-        total = self.con.execute(
-            f"SELECT COUNT(DISTINCT match_id) FROM participants WHERE champ = ? AND {here}",
-            (self.focus, *hargs)).fetchone()[0]
+        total = self._focus_total(here, tuple(hargs))
         pending = self._pending_count()
         recent, rate = _rates(self._rate_hist, self.stored, start)
         hit = f"{self.hits / self.matches_checked:.0%}" if self.matches_checked else "-"
@@ -936,11 +949,15 @@ def world_lines(con: sqlite3.Connection, settings: Settings, platforms: list) ->
     """The 15-minute block: the home server's pool status and, with several servers, how many
     games with the champion each one gave."""
     lines = []
+    role = settings.focus_role
     if settings.platform in platforms:
-        lines += pool.pool_lines(con, settings.focus_champ, settings.crawl_days, platform=settings.platform)
+        lines += pool.pool_lines(con, settings.focus_champ, settings.crawl_days, platform=settings.platform,
+                                 role=role)
     if len(platforms) > 1:
-        by = pool.games_by_server(con, settings.focus_champ, dbm.now() - settings.crawl_days * 86400)
+        by = pool.games_by_server(con, settings.focus_champ, dbm.now() - settings.crawl_days * 86400, role=role)
         name = pool.CHAMP_NAMES.get(settings.focus_champ, f"champion {settings.focus_champ}")
+        if role:
+            name += f" {ROLE_LABELS[role].lower()}"        # "Azir mid games by server"
         have = sorted((p for p in platforms if by.get(p)), key=lambda p: -by[p])
         line = (f"  {name} games by server (last {settings.crawl_days} days): "
                 + (", ".join(f"{PLATFORM_LABELS.get(p, p.upper())} {by[p]:,}" for p in have) or "none yet"))
@@ -949,6 +966,13 @@ def world_lines(con: sqlite3.Connection, settings: Settings, platforms: list) ->
             line += f" (none yet on {rest} other server{'s' if rest > 1 else ''})"
         lines.append(line)
     return lines
+
+
+def _focus_games(con: sqlite3.Connection, focus: int, role: str) -> int:
+    if role:
+        return con.execute("SELECT COUNT(DISTINCT match_id) FROM participants WHERE champ = ? AND role = ?",
+                           (focus, role)).fetchone()[0]
+    return con.execute("SELECT COUNT(DISTINCT match_id) FROM participants WHERE champ = ?", (focus,)).fetchone()[0]
 
 
 def run_world(crawlers: list, hours: float | None = None, max_matches: int | None = None, log=None) -> None:
@@ -1014,8 +1038,7 @@ def run_world(crawlers: list, hours: float | None = None, max_matches: int | Non
                 try:
                     stored = sum(c.stored for c in crawlers)
                     recent, rate = _rates(hist, stored, start)
-                    total = con.execute("SELECT COUNT(DISTINCT match_id) FROM participants WHERE champ = ?",
-                                        (first.focus,)).fetchone()[0]
+                    total = _focus_games(con, first.focus, first.role)
                     log(f"[{time.strftime('%H:%M:%S')}] All servers: stored {stored} new ({total:,} total)"
                         f" | last 10 min ~{recent:.0f}/h (since start ~{rate:.0f}/h)")
                 except Exception as err:   # a status line must never stop the crawler
@@ -1043,6 +1066,6 @@ def run_world(crawlers: list, hours: float | None = None, max_matches: int | Non
     if error:
         log(f"\n{error}")
         sys.exit(2)
-    total = con.execute(
-        "SELECT COUNT(DISTINCT match_id) FROM participants WHERE champ = ?", (first.focus,)).fetchone()[0]
-    log(f"Done: {total} games with this champion in the database. Next: python -m cbl build")
+    total = _focus_games(con, first.focus, first.role)
+    who = f"{pool.CHAMP_NAMES.get(first.focus, 'this champion')}" + (f" in {ROLE_LABELS[first.role].lower()}" if first.role else "")
+    log(f"Done: {total} games with {who} in the database. Next: python -m cbl build")

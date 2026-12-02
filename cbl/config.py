@@ -14,6 +14,18 @@ DATA_DIR = ROOT / "data"
 WEB_DIR = ROOT / "web"
 
 ROLES = ["TOP", "JUNGLE", "MIDDLE", "BOTTOM", "UTILITY"]
+_ROLE_NAMES = {"mid": "MIDDLE", "middle": "MIDDLE", "top": "TOP", "jungle": "JUNGLE", "jg": "JUNGLE",
+               "bot": "BOTTOM", "bottom": "BOTTOM", "adc": "BOTTOM", "support": "UTILITY", "sup": "UTILITY",
+               "utility": "UTILITY", "all": "", "any": ""}
+
+
+def parse_role(raw) -> tuple[str, str | None]:
+    """FOCUS_ROLE from .env: a role name (mid, top, jungle, bot, support) or 'all'.
+    Returns (role as in Riot's data or '' for all roles, the raw value if it's no role)."""
+    if raw is None or not str(raw).strip():
+        return "MIDDLE", None
+    role = _ROLE_NAMES.get(str(raw).strip().lower())
+    return ("MIDDLE", str(raw).strip()) if role is None else (role, None)
 ROLE_LABELS = {"TOP": "Top", "JUNGLE": "Jungle", "MIDDLE": "Mid", "BOTTOM": "Bot", "UTILITY": "Support"}
 
 RANKED_SOLO_QUEUE_ID = 420
@@ -117,6 +129,8 @@ class Settings:
     ladder_pages: int = 60         # max ladder pages per tier/division
     stats_patches: int = 2         # build stats from the N most recent patches
     keep_patches: int = 3          # the crawler removes games of older patches (0 = keep all)
+    focus_role: str = "MIDDLE"     # keep only games with the champion in this role ("" = any)
+    unknown_role: str | None = None
     min_games: int = 150           # min games for a champion-role to get a stats file
     live_insecure: bool = False    # skip cert check for the local game client (127.0.0.1 only)
     keep_awake: bool = True        # Windows: keep the PC from sleeping while the crawler runs
@@ -127,9 +141,12 @@ class Settings:
     def from_env(cls) -> "Settings":
         load_env()
         platforms, unknown = parse_platforms(os.environ.get("PLATFORMS"))
+        role, bad_role = parse_role(os.environ.get("FOCUS_ROLE"))
         return cls(
             platforms=platforms,
             unknown_platforms=unknown,
+            focus_role=role,
+            unknown_role=bad_role,
             api_key=os.environ.get("RIOT_API_KEY", "").strip(),
             platform=os.environ.get("PLATFORM", "euw1").strip().lower(),
             focus_champ=_int("FOCUS_CHAMPION", AZIR),

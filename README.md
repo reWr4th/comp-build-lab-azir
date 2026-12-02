@@ -93,6 +93,17 @@ python -m cbl status
 It shows how many games with Azir you have, per role and per server, and how many Azir players
 were found.
 
+### Only mid games
+
+The crawler keeps only games with Azir in mid (`FOCUS_ROLE=mid` in `.env`; `top`, `jungle`,
+`bot`, `support` or `all` also work). Riot's match lists can't be filtered by champion or
+role, so it still downloads a game's summary to see who played what. When Azir isn't mid
+there, it stops before the timeline (the other half of the cost), so such a game costs 1
+request instead of 2 and isn't stored. These games don't count as hits for the player they
+came from, so players who play Azir in other roles are dropped like players who rarely play
+him. Games already stored without Azir in mid are removed when the crawler starts, or right
+away with `python -m cbl prune` (see Disk space).
+
 ### Servers
 
 The crawler collects games on all 15 servers at once: one crawler per world region (Europe,
@@ -210,9 +221,9 @@ takes it.
 The build only uses the newest patches, so the crawler removes games of older patches on
 its own: it keeps the 3 newest (the 2 the build uses, plus one for `build --patches 3` on
 patch day; with a patch every two weeks, the 28 days the crawler searches stay inside those
-3). A removed
-game leaves only its ID, so it's never downloaded again, and the pool status still counts
-it. Set `KEEP_PATCHES` in `.env` to keep more, or `0` to keep everything.
+3). It also removes games without Azir in mid (`FOCUS_ROLE`). A removed game leaves only its
+ID, so it's never downloaded again, and the pool status still counts it. Set `KEEP_PATCHES`
+in `.env` to keep more patches, or `0` to keep them all.
 
 SQLite reuses the space of removed games instead of shrinking the file, so the file stops
 growing but doesn't get smaller. To make it smaller, stop the crawler and run:
@@ -221,9 +232,10 @@ growing but doesn't get smaller. To make it smaller, stop the crawler and run:
 python -m cbl prune
 ```
 
-It removes the old patches right away (`--keep 2` keeps only the two the build uses), clears
-IDs of checked games older than the crawl window, and rewrites the file without the empty
-space. That takes a minute or two and needs some free disk space while it runs.
+It removes games without Azir in mid and the old patches right away (`--keep 2` keeps only
+the two patches the build uses), clears IDs of checked games older than the crawl window,
+and rewrites the file without the empty space. That takes a minute or two and needs some
+free disk space while it runs. Run `python -m cbl build` afterwards so the stats match.
 
 ## Build the stats and open the app
 
@@ -251,7 +263,7 @@ choose the 5 enemies and press **Optimize my build and runes for this game**.
 |---|---|
 | `python -m cbl crawl` | Collect Plat+ ranked games with Azir on every server (`--hours 8`, `--max-matches 5000`) |
 | `python -m cbl status` | Games stored, games with Azir per role and per server, Azir players found, pool status, disk space |
-| `python -m cbl prune` | Remove games of old patches now and shrink the database file (`--keep 3`; stop the crawler first) |
+| `python -m cbl prune` | Remove games without Azir in mid and of old patches now, and shrink the database file (`--keep 3`; stop the crawler first) |
 | `python -m cbl build` | Train the model and compute the Azir stats (`--patches 2`, `--min-games 150`) |
 | `python -m cbl serve` | Start the app (`--lan` for your phone, `--port 8000`) |
 | `python -m cbl demo` | Create made-up Azir games to try the interface |
@@ -264,6 +276,7 @@ Tests: `python -m unittest discover -s tests -t .`
 |---|---|---|
 | `RIOT_API_KEY` | | Your key from developer.riotgames.com |
 | `FOCUS_CHAMPION` | 268 (Azir) | Champion id to collect games for; `0` = all games, like the original |
+| `FOCUS_ROLE` | mid | Keep only games with that champion in this role: `mid`, `top`, `jungle`, `bot`, `support`, or `all` |
 | `CRAWL_DAYS` | 28 | Only collect games from the last N days (about 2 patches) |
 | `STATS_PATCHES` | 2 | Build stats from the N most recent patches |
 | `KEEP_PATCHES` | 3 | The crawler removes games of older patches to save space (`0` = keep everything; never fewer than `STATS_PATCHES`) |

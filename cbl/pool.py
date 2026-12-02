@@ -28,7 +28,7 @@ import random
 import sqlite3
 
 from . import db as dbm
-from .config import APEX_TIERS, DIVISION_TIERS, DIVISIONS, PLATFORM_LABELS, RANKED_SOLO_QUEUE, Settings
+from .config import APEX_TIERS, DIVISION_TIERS, DIVISIONS, PLATFORM_LABELS, RANKED_SOLO_QUEUE, ROLE_LABELS, Settings
 from .riot import RiotClient, RiotHTTPError, say
 
 PAGE = 205                    # players per ladder page
@@ -46,6 +46,7 @@ ACTIVITY_KEEP_S = 30 * 86400  # ...and one read twice is used for 30 days (play 
 MIN_ACTIVITY = 60             # players read twice before there is a number
 GROUP_MIN_ACTIVITY = 25       # below this, a rank group uses the games per day of all groups
 CHECKED = "no focus champion"  # skip reason of a game downloaded and checked, without Azir
+OTHER_ROLE = "focus champion in another role"   # ... with Azir, but not in FOCUS_ROLE (e.g. top)
 GROUPS = [("Plat", ("PLATINUM",)), ("Emerald", ("EMERALD",)), ("Diamond", ("DIAMOND",)),
           ("Master+", tuple(APEX_TIERS))]
 GROUP_OF = {t: label for label, tiers in GROUPS for t in tiers}
@@ -202,7 +203,15 @@ def _server_cond(platform: str | None, col: str = "match_id") -> tuple[str, tupl
     return f"lower(substr({col}, 1, instr({col}, '_') - 1)) = ?", (platform.lower(),)
 
 
-def analyzed_games(con: sqlite3.Connection, focus: int, since: int, platform: str | None = None) -> tuple[int, int]:
+def has_focus(alias: str, focus: int, role: str = "") -> tuple[str, tuple]:
+    """SQL condition: game `alias` has the champion (in `role`, if given)."""
+    sql = (f"EXISTS (SELECT 1 FROM participants p WHERE p.match_id = {alias}.match_id AND p.champ = ?"
+           + (" AND p.role = ?)" if role else ")"))
+    return sql, ((focus, role) if role else (focus,))
+
+
+def analyzed_games(con: sqlite3.Connection, focus: int, since: int, platform: str | None = None,
+                   role: str = "") -> tuple[int, int]:
     """(games downloaded and checked, of which with the champion) among games played since
     `since` (on one server). Skipped games keep no date, but match IDs grow with time on
     each server, so the newest stored game older than `since` marks where the window starts
@@ -214,36 +223,41 @@ def analyzed_games(con: sqlite3.Connection, focus: int, since: int, platform: st
                       f" WHERE created < ? AND {cond}", (since, *args)).fetchone()[0] or 0
     stored = sum(con.execute(f"SELECT COUNT(*) FROM {t} WHERE created >= ? AND {cond}",
                              (since, *args)).fetchone()[0] for t in ("matches", "pruned"))
-    skipped = con.execute(f"SELECT COUNT(*) FROM skipped WHERE reason = ? AND {GAME_ID} > ? AND {cond}",
-                          (CHECKED, cut, *args)).fetchone()[0]
-    with_focus = stored_games(con, focus, since, platform=platform)
+    skipped = con.execute(f"SELECT COUNT(*) FROM skipped WHERE reason IN (?, ?) AND {GAME_ID} > ? AND {cond}",
+                          (CHECKED, OTHER_ROLE, cut, *args)).fetchone()[0]
+    with_focus = stored_games(con, focus, since, platform=platform, role=role)
     return stored + skipped, with_focus
 
 
 def stored_games(con: sqlite3.Connection, focus: int, since: int, by_tier: bool = False,
-                 platform: str | None = None):
-    """Games with the champion played since `since`: stored, or removed with an old patch."""
+                 platform: str | None = None, role: str = ""):
+    """Games with the champion (in `role`) played since `since`: stored, or removed with an
+    old patch (`pruned.focus` says whether they counted when they were removed)."""
     cond, args = _server_cond(platform, "m.match_id")
-    sql = ("SELECT {} FROM matches m WHERE m.created >= ? AND " + cond + " AND EXISTS"
-           " (SELECT 1 FROM participants p WHERE p.match_id = m.match_id AND p.champ = ?){}")
-    old = "SELECT {} FROM pruned m WHERE m.created >= ? AND " + cond + " AND m.focus = ?{}"
+    has, hargs = has_focus("m", focus, role)
+    queries = [("SELECT {} FROM matches m WHERE m.created >= ? AND " + cond + " AND " + has + "{}",
+                (since, *args, *hargs)),
+               ("SELECT {} FROM pruned m WHERE m.created >= ? AND " + cond + " AND m.focus = ?{}",
+                (since, *args, focus))]
     if by_tier:
         out: dict = {}
-        for q in (sql, old):
-            for tier, n in con.execute(q.format("m.tier, COUNT(*)", " GROUP BY m.tier"), (since, *args, focus)):
+        for q, params in queries:
+            for tier, n in con.execute(q.format("m.tier, COUNT(*)", " GROUP BY m.tier"), params):
                 out[tier] = out.get(tier, 0) + n
         return out
-    return sum(con.execute(q.format("COUNT(*)", ""), (since, *args, focus)).fetchone()[0] for q in (sql, old))
+    return sum(con.execute(q.format("COUNT(*)", ""), params).fetchone()[0] for q, params in queries)
 
 
-def games_by_server(con: sqlite3.Connection, focus: int, since: int) -> dict:
-    """Games with the champion played since `since`, per server ('euw1': n, ...)."""
+def games_by_server(con: sqlite3.Connection, focus: int, since: int, role: str = "") -> dict:
+    """Games with the champion (in `role`) played since `since`, per server ('euw1': n, ...)."""
     server = SERVER.replace("match_id", "m.match_id")
+    has, hargs = has_focus("m", focus, role)
     out: dict = {}
-    for q in (f"SELECT {server}, COUNT(*) FROM matches m WHERE m.created >= ? AND EXISTS"
-              " (SELECT 1 FROM participants p WHERE p.match_id = m.match_id AND p.champ = ?) GROUP BY 1",
-              f"SELECT {server}, COUNT(*) FROM pruned m WHERE m.created >= ? AND m.focus = ? GROUP BY 1"):
-        for srv, n in con.execute(q, (since, focus)):
+    for q, params in ((f"SELECT {server}, COUNT(*) FROM matches m WHERE m.created >= ? AND {has} GROUP BY 1",
+                       (since, *hargs)),
+                      (f"SELECT {server}, COUNT(*) FROM pruned m WHERE m.created >= ? AND m.focus = ? GROUP BY 1",
+                       (since, focus))):
+        for srv, n in con.execute(q, params):
             out[srv] = out.get(srv, 0) + n
     return out
 
@@ -259,10 +273,10 @@ def _ratio(ys, xs):
 
 
 def pool_estimate(con: sqlite3.Connection, focus: int, crawl_days: int, now: int | None = None,
-                  platform: str = "euw1") -> dict:
+                  platform: str = "euw1", role: str = "") -> dict:
     """The pool of one server (the home server, whose ladders the meter measures)."""
     now = dbm.now() if now is None else now
-    analyzed, with_focus = analyzed_games(con, focus, now - crawl_days * 86400, platform=platform)
+    analyzed, with_focus = analyzed_games(con, focus, now - crawl_days * 86400, platform=platform, role=role)
     players: dict[str, int] = {}
     ladders = 0
     for tier, size in con.execute("SELECT tier, size FROM pool_ladder"):
@@ -301,10 +315,10 @@ def pool_estimate(con: sqlite3.Connection, focus: int, crawl_days: int, now: int
 
 
 def rank_mix(con: sqlite3.Connection, focus: int, crawl_days: int, now: int | None = None,
-             platform: str | None = None) -> list:
+             platform: str | None = None, role: str = "") -> list:
     """Share of the stored games with the champion (crawl window) per rank group."""
     now = dbm.now() if now is None else now
-    counts = stored_games(con, focus, now - crawl_days * 86400, by_tier=True, platform=platform)
+    counts = stored_games(con, focus, now - crawl_days * 86400, by_tier=True, platform=platform, role=role)
     total = sum(counts.values())
     if not total:
         return []
@@ -319,10 +333,14 @@ def _round3(x: float) -> int:
     return int(round(x / step) * step)
 
 
-def pool_lines(con: sqlite3.Connection, focus: int, crawl_days: int, platform: str = "euw1") -> list[str]:
+def pool_lines(con: sqlite3.Connection, focus: int, crawl_days: int, platform: str = "euw1",
+               role: str = "") -> list[str]:
     name = CHAMP_NAMES.get(focus, f"champion {focus}")
+    games_of = f"{name} {ROLE_LABELS[role].lower()}" if role else name      # "Azir mid"
     server = PLATFORM_LABELS.get(platform, platform.upper())
-    est = pool_estimate(con, focus, crawl_days, platform=platform)
+    est = pool_estimate(con, focus, crawl_days, platform=platform, role=role)
+    if role:
+        name = f"{name} in {ROLE_LABELS[role].lower()}"                       # "with Azir in mid"
     if est["ready"]:
         first = (f"Pool status ({server}): {est['coverage']:.2%} of the total matches pool have already been analyzed"
                  f" ({est['analyzed']:,} of ~{_round3(est['pool']):,} Plat+ ranked games from the last"
@@ -334,9 +352,9 @@ def pool_lines(con: sqlite3.Connection, focus: int, crawl_days: int, platform: s
                  f" checker has time to spare, so the first number takes a day or more). Games analyzed from the"
                  f" last {crawl_days} days: {est['analyzed']:,}, {est['with_focus']:,} of them with {name}.")
     lines = [first]
-    mix = rank_mix(con, focus, crawl_days, platform=platform)
+    mix = rank_mix(con, focus, crawl_days, platform=platform, role=role)
     if mix:
-        line = f"  {name} games by rank ({server}): " + ", ".join(f"{label} {s:.0%}" for label, s in mix)
+        line = f"  {games_of} games by rank ({server}): " + ", ".join(f"{label} {s:.0%}" for label, s in mix)
         if est["ready"]:
             total = sum(g["games"] for g in est["groups"].values())
             line += " | all Plat+ games: " + ", ".join(

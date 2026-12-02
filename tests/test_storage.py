@@ -1,6 +1,7 @@
 """Removing games of old patches: what goes, what stays remembered, and the file shrinking."""
 import contextlib
 import io
+import os
 import random
 import sqlite3
 import tempfile
@@ -26,20 +27,30 @@ PER_PATCH = 30
 
 
 def fill(con, dd, pools, focus):
+    """Games of 4 patches; in each, most have the focus champion in mid, some have it in top,
+    some don't have it. Returns {patch: {"mid"/"other"/"none": [match ids]}}."""
     rng = random.Random(4)
     ids = {}
     for i, (patch, days) in enumerate(PATCHES.items()):
         for k in range(PER_PATCH):
             gid = 1000 * (i + 1) + k
-            m, t = make_game(rng, dd, pools, gid, focus=Focus(focus, "MIDDLE", rate=0.6),
+            where = "TOP" if k % 6 == 0 else "MIDDLE"
+            rate = 0.0 if k % 6 == 1 else 1.0
+            m, t = make_game(rng, dd, pools, gid, focus=Focus(focus, where, rate=rate),
                              version=f"{patch}.1.1", created_ms=(NOW - days * DAY + k * 60) * 1000)
             try:
                 dbm.store_match(con, parse(m, t), "EMERALD", PARSER_VERSION)
-                ids.setdefault(patch, []).append(m["metadata"]["matchId"])
             except SkipMatch:
-                pass
+                continue
+            roles = {p["teamPosition"] for p in m["info"]["participants"] if p["championId"] == focus}
+            kind = "mid" if "MIDDLE" in roles else "other" if roles else "none"
+            ids.setdefault(patch, {"mid": [], "other": [], "none": []})[kind].append(m["metadata"]["matchId"])
     con.commit()
     return ids
+
+
+def every(ids, patch=None, kinds=("mid", "other", "none")):
+    return [m for p, by in ids.items() if patch in (None, p) for k in kinds for m in by[k]]
 
 
 class StorageTest(unittest.TestCase):
@@ -62,14 +73,14 @@ class StorageTest(unittest.TestCase):
 
     def test_old_patches_go_but_are_remembered(self):
         self.con.execute("CREATE TABLE derived (match_id TEXT, pid INTEGER)")
-        self.con.executemany("INSERT INTO derived VALUES (?, 1)", [(m,) for ms in self.ids.values() for m in ms])
+        self.con.executemany("INSERT INTO derived VALUES (?, 1)", [(m,) for m in every(self.ids)])
         self.con.execute("INSERT INTO skipped VALUES ('EUW1_999', 'no focus champion')")
         self.con.commit()
         before = self.pool_numbers()
         old = storage.old_patches(self.con, 3)
         self.assertEqual(old, ["99.1"])
         removed = storage.remove_patches(self.con, old, self.focus)
-        gone = self.ids["99.1"]
+        gone = every(self.ids, "99.1")
         self.assertEqual(removed, len(gone))
         self.assertEqual(storage.patches(self.con), ["99.2", "99.3", "99.4"])
         q = ",".join("?" * len(gone))
@@ -89,12 +100,56 @@ class StorageTest(unittest.TestCase):
         self.assertEqual(storage.keep_count(Settings(keep_patches=3, stats_patches=2)), 3)
         self.assertEqual(storage.keep_count(Settings(keep_patches=1, stats_patches=2)), 2)   # never below the build
         self.assertEqual(storage.keep_count(Settings(keep_patches=0)), 0)                    # 0 = keep everything
-        self.assertEqual(storage.auto_prune(self.con, Settings(keep_patches=0, focus_champ=self.focus), print), 0)
+        any_role = dict(focus_champ=self.focus, focus_role="")
+        self.assertEqual(storage.auto_prune(self.con, Settings(keep_patches=0, **any_role), print), 0)
         logs = []
-        n = storage.auto_prune(self.con, Settings(keep_patches=2, focus_champ=self.focus), logs.append)
-        self.assertEqual(n, len(self.ids["99.1"]) + len(self.ids["99.2"]))
+        n = storage.auto_prune(self.con, Settings(keep_patches=2, **any_role), logs.append)
+        self.assertEqual(n, len(every(self.ids, "99.1")) + len(every(self.ids, "99.2")))
         self.assertIn("patch 99.1, 99.2", logs[0])
         self.assertEqual(storage.old_patches(self.con, 2), [])
+
+    def test_games_without_azir_in_mid_go(self):
+        since = NOW - 45 * DAY
+        before = (pool.analyzed_games(self.con, self.focus, since, platform="euw1", role="MIDDLE"),
+                  pool.games_by_server(self.con, self.focus, since, role="MIDDLE"))
+        logs = []
+        n = storage.auto_prune(self.con, Settings(keep_patches=0, focus_champ=self.focus), logs.append)
+        other, none = every(self.ids, kinds=("other",)), every(self.ids, kinds=("none",))
+        self.assertTrue(other and none)
+        self.assertEqual(n, len(other) + len(none))
+        self.assertEqual(logs[0], f"Removed {n} games without champion {self.focus} in mid ({len(other)} with"
+                                  f" champion {self.focus} in another role, {len(none)} without champion"
+                                  f" {self.focus}) (FOCUS_ROLE in .env).")
+        left = {m for (m,) in self.con.execute("SELECT match_id FROM matches")}
+        self.assertEqual(left, set(every(self.ids, kinds=("mid",))))
+        # recorded as checked games, not as games with the champion in mid
+        self.assertEqual(self.con.execute("SELECT COUNT(*) FROM pruned WHERE focus = 0").fetchone()[0], n)
+        after = (pool.analyzed_games(self.con, self.focus, since, platform="euw1", role="MIDDLE"),
+                 pool.games_by_server(self.con, self.focus, since, role="MIDDLE"))
+        self.assertEqual(after, before)
+        # nothing left to do the second time
+        self.assertEqual(storage.remove_other_roles(self.con, self.focus, "MIDDLE"), (0, 0))
+
+    def test_the_crawler_skips_other_roles_before_the_timeline(self):
+        rng = random.Random(5)
+        top = [make_game(rng, self.dd, self.pools, gid, focus=Focus(self.focus, "TOP", rate=1.0),
+                         version="99.4.1.1", created_ms=(NOW - 3600) * 1000) for gid in range(8000, 8004)]
+        fake = FakeRiot(top, self.focus)
+        c = FocusCrawler(fake, self.con, Settings(focus_champ=self.focus), log=lambda m: None,
+                         db_path=self.paths.db)
+        for m, _ in top:
+            mid = m["metadata"]["matchId"]
+            c.process_one(mid, "EMERALD", None)
+            self.assertEqual(self.con.execute("SELECT reason FROM skipped WHERE match_id = ?", (mid,)).fetchone()[0],
+                             pool.OTHER_ROLE)
+        self.assertEqual(fake.calls["match"], 4)
+        self.assertEqual(fake.calls["timeline"], 0)      # 1 request each instead of 2
+        self.assertEqual((c.hits, c.matches_checked, c.stored), (0, 4, 0))
+        # with FOCUS_ROLE=all they would count
+        c2 = FocusCrawler(FakeRiot(top, self.focus), self.con, Settings(focus_champ=self.focus, focus_role=""),
+                          log=lambda m: None, db_path=self.paths.db)
+        c2.process_one("EUW1_8000", "EMERALD", None)
+        self.assertEqual(c2.stored, 1)
 
     def test_tidy_keeps_what_the_crawler_may_still_meet(self):
         # checked games on two servers; IDs below the newest game older than the window go
@@ -119,7 +174,10 @@ class StorageTest(unittest.TestCase):
         c = FocusCrawler(FakeRiot(games, self.focus), self.con, settings, log=logs.append,
                          db_path=self.paths.db, idle_wait=0.05)
         c.run()
-        self.assertTrue(any(f"Removed {len(self.ids['99.1'])} games of patch 99.1" in m for m in logs), logs[:5])
+        self.assertTrue(any(f"Removed {len(every(self.ids, kinds=('other', 'none')))} games without" in m
+                            for m in logs), logs[:5])
+        mids_991 = len(self.ids["99.1"]["mid"])
+        self.assertTrue(any(f"Removed {mids_991} games of patch 99.1" in m for m in logs), logs[:5])
         self.assertEqual(storage.patches(self.con), ["99.2", "99.3", "99.4"])
         self.assertFalse(storage.crawler_running(self.con))     # cleared when it stopped
 
@@ -143,6 +201,8 @@ class StorageTest(unittest.TestCase):
         self.con.close()
         old = config.DATA_DIR
         config.DATA_DIR = self.paths.base
+        env = {k: os.environ.pop(k, None) for k in ("FOCUS_CHAMPION", "FOCUS_ROLE", "KEEP_PATCHES", "STATS_PATCHES")}
+        os.environ["FOCUS_CHAMPION"] = str(self.focus)
         try:
             out = io.StringIO()
             with contextlib.redirect_stdout(out):
@@ -153,14 +213,21 @@ class StorageTest(unittest.TestCase):
                 main(["status"])
         finally:
             config.DATA_DIR = old
+            for k, v in env.items():
+                os.environ.pop(k, None)
+                if v is not None:
+                    os.environ[k] = v
             self.con = dbm.connect(self.paths.db)
         text = out.getvalue()
-        self.assertIn(f"Removed {len(self.ids['99.1'])} games of patch 99.1 (kept: 99.2, 99.3, 99.4).", text)
+        other, none = every(self.ids, kinds=("other",)), every(self.ids, kinds=("none",))
+        self.assertIn(f"Removed {len(other) + len(none)} games without champion {self.focus} in mid", text)
+        self.assertIn(f"Removed {len(self.ids['99.1']['mid'])} games of patch 99.1 (kept: 99.2, 99.3, 99.4).", text)
         self.assertIn("The crawler is running, so the file can't be made smaller now", text)
-        self.assertIn(f"Removed {len(self.ids['99.2'])} games of patch 99.2 (kept: 99.3, 99.4).", text)
+        self.assertIn(f"Every game has champion {self.focus} in mid: nothing to remove for FOCUS_ROLE.", text)
+        self.assertIn(f"Removed {len(self.ids['99.2']['mid'])} games of patch 99.2 (kept: 99.3, 99.4).", text)
         self.assertIn("Database: ", text)
         self.assertIn("Storage: ", text)
-        self.assertIn("games of old patches removed (only their IDs are kept)", text)
+        self.assertIn("games removed (old patches, or without the champion in its role", text)
 
 
 if __name__ == "__main__":
