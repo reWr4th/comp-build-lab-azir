@@ -204,9 +204,14 @@ def _server_cond(platform: str | None, col: str = "match_id") -> tuple[str, tupl
 
 
 def has_focus(alias: str, focus: int, role: str = "") -> tuple[str, tuple]:
-    """SQL condition: game `alias` has the champion (in `role`, if given)."""
-    sql = (f"EXISTS (SELECT 1 FROM participants p WHERE p.match_id = {alias}.match_id AND p.champ = ?"
-           + (" AND p.role = ?)" if role else ")"))
+    """SQL condition: game `alias` has the champion (in `role`, if given).
+
+    Written as `IN (list of games)`, which SQLite works out once per query. A per-game
+    `EXISTS (... p.match_id = m.match_id AND p.champ = ? AND p.role = ?)` lets SQLite use the
+    (champ, role) index and read every Azir mid row again for each game: hours on a big
+    database."""
+    sql = (f"{alias}.match_id IN (SELECT match_id FROM participants WHERE champ = ?"
+           + (" AND role = ?)" if role else ")"))
     return sql, ((focus, role) if role else (focus,))
 
 

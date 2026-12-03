@@ -230,5 +230,38 @@ class StorageTest(unittest.TestCase):
         self.assertIn("games removed (old patches, or without the champion in its role", text)
 
 
+class BigDatabaseTest(unittest.TestCase):
+    """The role checks must stay fast with thousands of Azir mid games: a per-game subquery
+    that SQLite answers from the (champ, role) index reads every Azir mid row again for each
+    game, which took hours on a real database."""
+
+    def test_role_checks_are_fast(self):
+        con = dbm.connect(Path(tempfile.mkdtemp(prefix="cbl-big-")) / "cbl.db")
+        rng = random.Random(1)
+        roles = ["TOP", "JUNGLE", "MIDDLE", "BOTTOM", "UTILITY"]
+        matches, parts = [], []
+        for g in range(8000):
+            mid = f"EUW1_{1_000_000 + g}"
+            matches.append((mid, "99.4", NOW - 3600 - g, 1800, 100, "EMERALD", b"", b"", b"", 1))
+            azir = "MIDDLE" if g % 6 else "TOP"
+            for pid in range(1, 11):
+                role = roles[(pid - 1) % 5]
+                champ = 268 if pid <= 5 and role == azir else rng.randint(300, 900)
+                parts.append((mid, pid, 100 if pid <= 5 else 200, champ, role, 1, "", 0, 0, "", "", 0, 0, 0, 0))
+        con.executemany("INSERT INTO matches(match_id, patch, created, duration, winner, tier, frames, pgold, pur,"
+                        " parser) VALUES (?,?,?,?,?,?,?,?,?,?)", matches)
+        con.executemany("INSERT INTO participants VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)", parts)
+        con.commit()
+        has, args = pool.has_focus("m", 268, "MIDDLE")
+        plan = " ".join(r[-1] for r in con.execute(f"EXPLAIN QUERY PLAN SELECT 1 FROM matches m WHERE {has}", args))
+        self.assertNotIn("CORRELATED", plan)
+        t = time.time()
+        self.assertEqual(pool.stored_games(con, 268, 0, role="MIDDLE"), 8000 - 1334)
+        self.assertEqual(pool.games_by_server(con, 268, 0, role="MIDDLE"), {"euw1": 8000 - 1334})
+        self.assertEqual(storage.remove_other_roles(con, 268, "MIDDLE"), (1334, 1334))
+        self.assertLess(time.time() - t, 5.0)
+        con.close()
+
+
 if __name__ == "__main__":
     unittest.main()
