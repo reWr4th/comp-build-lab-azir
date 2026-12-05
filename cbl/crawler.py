@@ -124,6 +124,7 @@ class Crawler:
         self.stored = 0
         self.skipped = 0
         self.reject_reason = pool.CHECKED    # set by _accept: why the last match was turned down
+        self.limit: GameLimit | None = None  # MAX_GAMES, shared by the regions of a run
         self.error_log: Path | None = None   # where report_error writes the details
         # the server whose ladders this crawler reads (euw1, kr, ...)
         self.platform = platform or getattr(client, "platform", None) or settings.platform
@@ -284,20 +285,28 @@ class Crawler:
         self.con.commit()
         if not accepted:
             return self._skip(match_id, self.reject_reason)
-        timeline = self.client.timeline(match_id)
-        if not timeline:
-            return self._skip(match_id, "no timeline")
+        if self.limit is not None and not self.limit.take():
+            return None     # no room (MAX_GAMES): it stays queued until prune makes room
+        stored = False
         try:
-            parsed = parse(match, timeline)
-        except SkipMatch as why:
-            return self._skip(match_id, str(why))
-        except (KeyError, TypeError, ValueError) as err:
-            return self._skip(match_id, f"parse error: {err}"[:200])
-        dbm.store_match(self.con, parsed, tier, PARSER_VERSION)
-        self.con.execute("DELETE FROM pending WHERE match_id=?", (match_id,))
-        self._stored(match, source)
-        self.con.commit()
-        self.stored += 1
+            timeline = self.client.timeline(match_id)
+            if not timeline:
+                return self._skip(match_id, "no timeline")
+            try:
+                parsed = parse(match, timeline)
+            except SkipMatch as why:
+                return self._skip(match_id, str(why))
+            except (KeyError, TypeError, ValueError) as err:
+                return self._skip(match_id, f"parse error: {err}"[:200])
+            dbm.store_match(self.con, parsed, tier, PARSER_VERSION)
+            self.con.execute("DELETE FROM pending WHERE match_id=?", (match_id,))
+            self._stored(match, source)
+            self.con.commit()
+            stored = True
+            self.stored += 1
+        finally:
+            if self.limit is not None:
+                self.limit.release(stored)
 
     # -- main loop --------------------------------------------------------------------
     def step(self) -> bool:
@@ -399,6 +408,51 @@ FAST_REVISIT_RATE = 0.5
 SCREEN_VERSION = "3"          # bump to re-check players screened by an older rule
 POOL_LOG_S = 15 * 60          # print the pool status (cbl/pool.py) every 15 minutes
 PRUNE_EVERY_S = 6 * 3600      # remove games of old patches (KEEP_PATCHES) this often
+TOTAL_LINE_S = 60             # the "All servers" line, with several regions
+
+
+class GameLimit:
+    """MAX_GAMES: how many games with the champion (in the focus role) the database may hold.
+    Shared by all regions of a run. A slot is reserved before a game's timeline is downloaded
+    and kept only if the game is stored, so together the regions stop exactly at the limit."""
+
+    def __init__(self, limit: int, stored: int):
+        self.limit = max(0, int(limit or 0))     # 0 = no limit
+        self.stored = stored                     # games in the database (counted at the start)
+        self.reserved = 0                        # games being downloaded right now
+        self.lock = threading.Lock()
+
+    def full(self) -> bool:
+        return bool(self.limit) and self.stored >= self.limit
+
+    def room(self) -> bool:
+        """A slot is free now (all of them may be reserved by other regions for a moment)."""
+        return not self.limit or self.stored + self.reserved < self.limit
+
+    def take(self) -> bool:
+        with self.lock:
+            if not self.room():
+                return False
+            self.reserved += 1
+            return True
+
+    def release(self, stored: bool) -> None:
+        with self.lock:
+            self.reserved -= 1
+            self.stored += int(stored)
+
+    def progress(self, total: int | None = None) -> str:
+        """'40,000 of 65,536 in total (61.0%)'."""
+        total = self.stored if total is None else total
+        if not self.limit:
+            return f"{total:,} total"
+        return f"{total:,} of {self.limit:,} in total ({total / self.limit:.1%})"
+
+
+def limit_message(limit: int, who: str) -> str:
+    return (f"Reached the limit of {limit:,} games with {who} (MAX_GAMES in .env): nothing more is"
+            " collected until there's room. When a new patch comes out, run python -m cbl prune to"
+            " remove the oldest one (or python -m cbl prune --keep 2 to make room now).")
 
 
 def weighted_tier_order(rng: random.Random) -> list[str]:
@@ -844,7 +898,11 @@ class FocusCrawler(Crawler):
         mids = self.con.execute(f"SELECT COUNT(*) FROM players WHERE {servers} AND mid_seen = 1 AND screened = 0",
                                 sargs).fetchone()[0]
         where = f" {self.tag}:" if self.tag else ""
-        return (f"[{time.strftime('%H:%M:%S')}]{where} stored {self.stored} new ({total} total)"
+        if not self.tag and self.limit is not None and self.limit.limit:
+            total = f", {self.limit.progress()}"         # one region: its total is everything
+        else:
+            total = f" ({total} total)"
+        return (f"[{time.strftime('%H:%M:%S')}]{where} stored {self.stored} new{total}"
                 f" | last 10 min ~{recent:.0f}/h (since start ~{rate:.0f}/h)"
                 f" | hit rate {hit} | queued {pending} | players: {mains} play it, {confirmed} confirmed"
                 f" (checked {checked}, mids to check {mids})")
@@ -882,6 +940,11 @@ class FocusCrawler(Crawler):
         try:
             self.con = dbm.connect(self.db_path)       # each thread uses its own connection
             while not self.stop.is_set():
+                if self.limit is not None and not self.limit.room():
+                    if self.limit.full():
+                        break                          # MAX_GAMES reached: run_world says so
+                    self.stop.wait(1.0)                # the last slots are being downloaded
+                    continue
                 try:
                     result = self.step_focus()
                     if result == "wait":
@@ -968,11 +1031,7 @@ def world_lines(con: sqlite3.Connection, settings: Settings, platforms: list) ->
     return lines
 
 
-def _focus_games(con: sqlite3.Connection, focus: int, role: str) -> int:
-    if role:
-        return con.execute("SELECT COUNT(DISTINCT match_id) FROM participants WHERE champ = ? AND role = ?",
-                           (focus, role)).fetchone()[0]
-    return con.execute("SELECT COUNT(DISTINCT match_id) FROM participants WHERE champ = ?", (focus,)).fetchone()[0]
+_focus_games = pool.focus_games
 
 
 def run_world(crawlers: list, hours: float | None = None, max_matches: int | None = None, log=None) -> None:
@@ -990,6 +1049,13 @@ def run_world(crawlers: list, hours: float | None = None, max_matches: int | Non
     first._upgrade()
     storage.mark_alive(con)
     storage.auto_prune(con, first.settings, log)
+    who = pool.with_role(first.focus, first.role)
+    limit = GameLimit(first.settings.max_games, _focus_games(con, first.focus, first.role))
+    if limit.full():
+        log(limit_message(limit.limit, who))
+        storage.mark_stopped(con)
+        log(f"Done: {limit.stored} games with {who} in the database. Next: python -m cbl build")
+        return
     stop = threading.Event()
     world = {"clients": [x for c in crawlers for x in (c.client, *c.screener_clients.values())],
              "refused": set(), "servers": len(platforms)}
@@ -997,6 +1063,7 @@ def run_world(crawlers: list, hours: float | None = None, max_matches: int | Non
     for c in crawlers:
         c.stop = stop
         c.world = world
+        c.limit = limit
         if len(crawlers) > 1:
             c.status_every = 60.0    # one line a minute per region, plus one for all of them
         for p in c.platforms:
@@ -1033,13 +1100,14 @@ def run_world(crawlers: list, hours: float | None = None, max_matches: int | Non
                     _rollback(con)
                     if not _busy(err):
                         report_error(log, first.error_log, "cleanup", err)
-            if len(crawlers) > 1 and time.time() - last_total >= 60:
+            if len(crawlers) > 1 and time.time() - last_total >= TOTAL_LINE_S:
                 last_total = time.time()
                 try:
                     stored = sum(c.stored for c in crawlers)
                     recent, rate = _rates(hist, stored, start)
                     total = _focus_games(con, first.focus, first.role)
-                    log(f"[{time.strftime('%H:%M:%S')}] All servers: stored {stored} new ({total:,} total)"
+                    what = f", {limit.progress(total)}" if limit.limit else f" ({total:,} total)"
+                    log(f"[{time.strftime('%H:%M:%S')}] All servers: stored {stored} new{what}"
                         f" | last 10 min ~{recent:.0f}/h (since start ~{rate:.0f}/h)")
                 except Exception as err:   # a status line must never stop the crawler
                     _rollback(con)
@@ -1066,6 +1134,7 @@ def run_world(crawlers: list, hours: float | None = None, max_matches: int | Non
     if error:
         log(f"\n{error}")
         sys.exit(2)
+    if limit.full():
+        log(limit_message(limit.limit, who))
     total = _focus_games(con, first.focus, first.role)
-    who = f"{pool.CHAMP_NAMES.get(first.focus, 'this champion')}" + (f" in {ROLE_LABELS[first.role].lower()}" if first.role else "")
     log(f"Done: {total} games with {who} in the database. Next: python -m cbl build")

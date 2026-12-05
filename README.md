@@ -104,6 +104,19 @@ came from, so players who play Azir in other roles are dropped like players who 
 him. Games already stored without Azir in mid are removed when the crawler starts, or right
 away with `python -m cbl prune` (see Disk space).
 
+### Game limit
+
+The crawler stops at 65,536 Azir mid games (2^16), about what the recommendations need
+against any comp (`MAX_GAMES` in `.env`; `0` for no limit). The `All servers` line shows how
+far along it is (`18,950 of 65,536 in total (28.9%)`), and `python -m cbl status` shows the
+count too. The regions reserve a slot before downloading a game, so together they stop at
+exactly the limit.
+
+Once it's full, the crawler says so and stops, and starting it again does nothing until
+there's room. When a new patch is out, run `python -m cbl prune`: it removes the oldest
+patch. It asks Data Dragon which patch is out now, so it works even though no game of the
+new patch could be stored yet. `python -m cbl prune --keep 2` makes room right away.
+
 ### Servers
 
 The crawler collects games on all 15 servers at once: one crawler per world region (Europe,
@@ -122,7 +135,7 @@ example:
 
 ```
 [22:41:03] Asia: stored 120 new (1,310 total) | last 10 min ~150/h (since start ~140/h) | hit rate 20% | ...
-[22:41:05] All servers: stored 450 new (18,950 total) | last 10 min ~520/h (since start ~480/h)
+[22:41:05] All servers: stored 450 new, 18,950 of 65,536 in total (28.9%) | last 10 min ~520/h (since start ~480/h)
 ```
 
 Lines that start with `[KR]`, `[NA]`... come from that server's player checker. Every 15
@@ -213,7 +226,7 @@ In the morning, if the status lines are still coming, it ran all night. Stop it 
 ### Disk space
 
 A game takes about 5 KB in the database, plus about 3 KB of build tables while it's in the
-two patches the build uses: 60,000 games are roughly 0.5 GB. The rest of a big database is
+two patches the build uses: the 65,536-game limit is roughly 0.5 GB. The rest of a big database is
 mostly bookkeeping (players found and checked, games checked without Azir) and space that
 SQLite keeps after rows are deleted. `python -m cbl status` shows the size and roughly what
 takes it.
@@ -277,6 +290,7 @@ Tests: `python -m unittest discover -s tests -t .`
 | `RIOT_API_KEY` | | Your key from developer.riotgames.com |
 | `FOCUS_CHAMPION` | 268 (Azir) | Champion id to collect games for; `0` = all games, like the original |
 | `FOCUS_ROLE` | mid | Keep only games with that champion in this role: `mid`, `top`, `jungle`, `bot`, `support`, or `all` |
+| `MAX_GAMES` | 65536 | Stop collecting at this many games with that champion (in that role); `0` = no limit |
 | `CRAWL_DAYS` | 28 | Only collect games from the last N days (about 2 patches) |
 | `STATS_PATCHES` | 2 | Build stats from the N most recent patches |
 | `KEEP_PATCHES` | 3 | The crawler removes games of older patches to save space (`0` = keep everything; never fewer than `STATS_PATCHES`) |

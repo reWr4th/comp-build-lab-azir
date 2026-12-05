@@ -8,6 +8,7 @@ import tempfile
 import time
 import unittest
 from pathlib import Path
+from unittest import mock
 
 from cbl import config
 from cbl import db as dbm
@@ -205,7 +206,7 @@ class StorageTest(unittest.TestCase):
         os.environ["FOCUS_CHAMPION"] = str(self.focus)
         try:
             out = io.StringIO()
-            with contextlib.redirect_stdout(out):
+            with contextlib.redirect_stdout(out), mock.patch("cbl.ddragon.latest_version", lambda: "99.4.1"):
                 from cbl.__main__ import main
                 main(["prune"])                      # crawler "running": no shrinking
                 storage.mark_stopped(dbm.connect(self.paths.db))

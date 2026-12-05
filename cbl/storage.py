@@ -62,9 +62,29 @@ def patches(con: sqlite3.Connection) -> list[str]:
                   key=patch_key)
 
 
-def old_patches(con: sqlite3.Connection, keep: int) -> list[str]:
-    have = patches(con)
-    return have[:-keep] if keep > 0 and len(have) > keep else []
+def kept_patches(con: sqlite3.Connection, keep: int, live: str | None = None) -> list[str]:
+    """The `keep` newest patches, counting `live` (the patch out now, from Data Dragon) even
+    with no games of it yet: once the limit (MAX_GAMES) is reached nothing new is stored, so
+    a new patch would never show up in the database otherwise."""
+    every = set(patches(con)) | ({live} if live and live != "unknown" else set())
+    return sorted(every, key=patch_key)[-keep:] if keep > 0 else sorted(every, key=patch_key)
+
+
+def old_patches(con: sqlite3.Connection, keep: int, live: str | None = None) -> list[str]:
+    kept = set(kept_patches(con, keep, live))
+    return [p for p in patches(con) if p not in kept]
+
+
+def limit_line(con: sqlite3.Connection, settings: Settings) -> str | None:
+    """'Azir in mid: 40,000 games of 65,536 (61.0%), the limit (MAX_GAMES)'."""
+    if not settings.focus_champ:
+        return None
+    n = pool.focus_games(con, settings.focus_champ, settings.focus_role)
+    who = pool.with_role(settings.focus_champ, settings.focus_role)
+    if not settings.max_games:
+        return f"{who}: {n:,} games (no limit: MAX_GAMES=0)"
+    full = " - full: nothing more is collected until prune makes room" if n >= settings.max_games else ""
+    return f"{who}: {n:,} games of {settings.max_games:,} ({n / settings.max_games:.1%}), the limit (MAX_GAMES){full}"
 
 
 def _table_exists(con: sqlite3.Connection, name: str) -> bool:

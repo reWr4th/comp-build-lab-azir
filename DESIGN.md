@@ -258,6 +258,14 @@ crawler  ──►  SQLite (data/cbl.db)  ──►  build  ──►  data/stat
   timeline: 1 request instead of 2, and no hit for the player it came from, so players
   who play Azir elsewhere are dropped by the hit-rate rule. The pool status counts such
   games as analyzed, not as Azir mid games.
+  Limit: `MAX_GAMES` (65,536 = 2^16, close to the ~60k games the matchup effects need)
+  caps the Azir mid games in the database. `GameLimit` is shared by the regions: a slot is
+  reserved after a game passes the role check and before its timeline is downloaded, kept
+  if the game is stored and given back if not, so the regions stop at exactly the limit
+  and nothing is downloaded past it. Full means the run ends; the next run ends at once.
+  Room comes from `prune`, which counts the patch Data Dragon says is out as the newest
+  even with no games of it (a full database can't store one, so the patch would never
+  appear otherwise); the crawler's own cleanup only counts patches in the database.
   Storage (`cbl/storage.py`): a game is ~5 KB (compressed int32 blobs + 10 participant
   rows), ~3 KB more in the build tables while it's in the build's patches. The build reads
   only the `STATS_PATCHES` newest patches, so the crawler deletes games of patches older

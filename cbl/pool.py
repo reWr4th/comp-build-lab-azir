@@ -203,6 +203,19 @@ def _server_cond(platform: str | None, col: str = "match_id") -> tuple[str, tupl
     return f"lower(substr({col}, 1, instr({col}, '_') - 1)) = ?", (platform.lower(),)
 
 
+def with_role(focus: int, role: str = "") -> str:
+    """'Azir in mid'."""
+    return CHAMP_NAMES.get(focus, f"champion {focus}") + (f" in {ROLE_LABELS[role].lower()}" if role else "")
+
+
+def focus_games(con: sqlite3.Connection, focus: int, role: str = "") -> int:
+    """Stored games with the champion (in `role`): what MAX_GAMES limits."""
+    if role:
+        return con.execute("SELECT COUNT(DISTINCT match_id) FROM participants WHERE champ = ? AND role = ?",
+                           (focus, role)).fetchone()[0]
+    return con.execute("SELECT COUNT(DISTINCT match_id) FROM participants WHERE champ = ?", (focus,)).fetchone()[0]
+
+
 def has_focus(alias: str, focus: int, role: str = "") -> tuple[str, tuple]:
     """SQL condition: game `alias` has the champion (in `role`, if given).
 

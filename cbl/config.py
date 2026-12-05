@@ -130,6 +130,7 @@ class Settings:
     stats_patches: int = 2         # build stats from the N most recent patches
     keep_patches: int = 3          # the crawler removes games of older patches (0 = keep all)
     focus_role: str = "MIDDLE"     # keep only games with the champion in this role ("" = any)
+    max_games: int = 65536         # stop collecting at this many games with the champion (0 = no limit)
     unknown_role: str | None = None
     min_games: int = 150           # min games for a champion-role to get a stats file
     live_insecure: bool = False    # skip cert check for the local game client (127.0.0.1 only)
@@ -156,6 +157,7 @@ class Settings:
             ladder_pages=_int("LADDER_PAGES", 60),
             stats_patches=_int("STATS_PATCHES", 2),
             keep_patches=_int("KEEP_PATCHES", 3),
+            max_games=_int("MAX_GAMES", 65536),
             min_games=_int("MIN_GAMES", 150),
             live_insecure=os.environ.get("LIVE_INSECURE_LOCALHOST", "0").strip() == "1",
             keep_awake=os.environ.get("KEEP_AWAKE", "1").strip() != "0",
