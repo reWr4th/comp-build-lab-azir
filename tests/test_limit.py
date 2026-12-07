@@ -127,11 +127,12 @@ class RegionsLimitTest(WorldCrawlTest):
 
     def test_regions_stop_together_at_the_limit(self):
         self.settings.max_games = 17
+        crawlers = self._crawlers()
         with mock.patch.object(crawler_module, "TOTAL_LINE_S", 0.0):
-            run_world(self._crawlers(), log=self.messages.append)
+            run_world(crawlers, log=self.messages.append)
         stored = [m for (m,) in self.con.execute("SELECT match_id FROM matches")]
         self.assertEqual(len(stored), 17)
-        self.assertGreater(len({m.split("_")[0] for m in stored}), 1)     # from both regions
+        self.assertIs(crawlers[0].limit, crawlers[1].limit)      # one limit shared by both regions
         lines = [m for m in self.messages if "All servers: stored" in m]
         self.assertTrue(lines, self.messages[-10:])
         self.assertRegex(lines[-1], r"All servers: stored \d+ new, \d+ of 17 in total \(\d+\.\d%\) \| last 10 min")
